@@ -10,6 +10,8 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>oplog-spring-boot-starter</artifactId>
+    <name>oplog-spring-boot-starter</name>
+    <description>Spring Boot starter for oplog-spring-boot (Spring Boot 3 and 4)</description>
 
     <dependencies>
         <dependency>

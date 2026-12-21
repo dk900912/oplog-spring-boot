@@ -10,6 +10,8 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>oplog-spring-boot-autoconfigure</artifactId>
+    <name>oplog-spring-boot-autoconfigure</name>
+    <description>Spring Boot auto-configuration module for oplog-spring-boot</description>
 
     <dependencies>
         <dependency>

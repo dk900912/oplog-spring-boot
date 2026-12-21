@@ -10,6 +10,8 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>oplog-core</artifactId>
+    <name>oplog-core</name>
+    <description>Core abstractions, SpEL parser, and native diff engine for oplog-spring-boot</description>
 
     <dependencies>
         <dependency>
