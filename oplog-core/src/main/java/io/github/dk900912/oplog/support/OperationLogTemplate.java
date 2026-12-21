@@ -1,7 +1,5 @@
 package io.github.dk900912.oplog.support;
 
-import de.danielbechler.diff.ObjectDifferBuilder;
-import de.danielbechler.diff.node.DiffNode;
 import io.github.dk900912.oplog.context.OperationLogContext;
 import io.github.dk900912.oplog.context.OperationLogContextSupport;
 import io.github.dk900912.oplog.context.OperationLogSynchronizationManager;
@@ -9,50 +7,55 @@ import io.github.dk900912.oplog.model.BizCategory;
 import io.github.dk900912.oplog.model.LogRecord;
 import io.github.dk900912.oplog.model.MethodInvocationResult;
 import io.github.dk900912.oplog.model.OperationLogInfo;
+import io.github.dk900912.oplog.model.OperationLogMetadata;
 import io.github.dk900912.oplog.model.Operator;
-import io.github.dk900912.oplog.model.ParsableBizInfo;
-import io.github.dk900912.oplog.parser.BizAttributeBasedSpExprParser;
-import io.github.dk900912.oplog.parser.OperationLogAnnotationAttributeMapParser;
+import io.github.dk900912.oplog.model.SpelEvaluationTarget;
+import io.github.dk900912.oplog.parser.OperationLogSpelParser;
+import io.github.dk900912.oplog.parser.OperationLogMetadataParser;
 import io.github.dk900912.oplog.parser.RequestMappingParser;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.OperatorService;
-import io.github.dk900912.oplog.support.diff.DiffMapVisitor;
-import io.github.dk900912.oplog.support.diff.DiffSelectorMethod;
-import io.github.dk900912.oplog.support.diff.DiffSelectorRegistry;
+import io.github.dk900912.oplog.support.diff.DefaultDiffEngine;
+import io.github.dk900912.oplog.support.diff.DefaultTextDiffFormatter;
+import io.github.dk900912.oplog.support.diff.DiffEngine;
+import io.github.dk900912.oplog.support.diff.DiffFormatter;
+import io.github.dk900912.oplog.support.diff.DiffOptions;
+import io.github.dk900912.oplog.support.diff.DiffSpec;
+import io.github.dk900912.oplog.support.diff.FieldDiff;
 import org.aopalliance.intercept.MethodInvocation;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.core.MethodParameter;
-import org.springframework.core.convert.ConversionFailedException;
-import org.springframework.core.convert.ConversionService;
+import org.springframework.beans.BeansException;
+import org.springframework.beans.factory.BeanFactory;
+import org.springframework.beans.factory.BeanFactoryAware;
+import org.jspecify.annotations.Nullable;
 import org.springframework.util.Assert;
-import org.springframework.util.ReflectionUtils;
+import org.springframework.util.ClassUtils;
 import org.springframework.util.StopWatch;
 
-import java.lang.reflect.Method;
 import java.time.LocalDateTime;
-import java.util.Map;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.UnaryOperator;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
-import static io.github.dk900912.oplog.constant.Constants.BIZ_CATEGORY;
-import static io.github.dk900912.oplog.constant.Constants.BIZ_NO;
-import static io.github.dk900912.oplog.constant.Constants.BIZ_TARGET;
-import static io.github.dk900912.oplog.constant.Constants.DIFF_SELECTOR;
+import static io.github.dk900912.oplog.context.OperationLogContext.CURRENT_CONTENT;
+import static io.github.dk900912.oplog.context.OperationLogContext.HAS_CURRENT_CONTENT;
 import static io.github.dk900912.oplog.context.OperationLogContext.OPERATION_LOG_INFO;
 import static io.github.dk900912.oplog.context.OperationLogContext.PREVIOUS_CONTENT;
 
 /**
- * Template class that simplifies the execution of business logics with operation log semantics.
+ * Template class that simplifies the execution of business logic with operation log semantics.
  * <p>
  * This class is thread-safe and suitable for concurrent access.
  *
  * @author dukui
  */
-public class OperationLogTemplate implements OperationLogOperations {
+public class OperationLogTemplate implements OperationLogOperations, BeanFactoryAware {
 
     private static final Logger logger = LoggerFactory.getLogger(OperationLogTemplate.class);
 
@@ -62,22 +65,32 @@ public class OperationLogTemplate implements OperationLogOperations {
 
     private OperationResultAnalyzerService operationResultAnalyzerService;
 
-    private final BizAttributeBasedSpExprParser bizAttributeBasedSpExprParser;
+    private DiffEngine diffEngine = new DefaultDiffEngine();
+
+    private DiffFormatter diffFormatter = new DefaultTextDiffFormatter();
+
+    private DiffOptions diffOptions = DiffOptions.defaults();
+
+    private boolean diffOnFailure = false;
+
+    private final OperationLogSpelParser spExprParser;
 
     private final RequestMappingParser requestMappingParser;
 
-    private final OperationLogAnnotationAttributeMapParser operationLogAnnotationAttributeMapParser;
+    private final OperationLogMetadataParser annotationParser;
 
     private final String tenant;
 
-    private final ConversionService conversionService;
-
-    public OperationLogTemplate(String tenant, ConversionService conversionService) {
-        this.bizAttributeBasedSpExprParser = new BizAttributeBasedSpExprParser();
+    public OperationLogTemplate(String tenant) {
+        this.spExprParser = new OperationLogSpelParser();
         this.requestMappingParser = new RequestMappingParser();
-        this.operationLogAnnotationAttributeMapParser = new OperationLogAnnotationAttributeMapParser();
+        this.annotationParser = new OperationLogMetadataParser();
         this.tenant = tenant;
-        this.conversionService = conversionService;
+    }
+
+    @Override
+    public void setBeanFactory(BeanFactory beanFactory) throws BeansException {
+        this.spExprParser.setBeanFactory(beanFactory);
     }
 
     public void setOperatorService(OperatorService operatorService) {
@@ -92,6 +105,22 @@ public class OperationLogTemplate implements OperationLogOperations {
         this.operationResultAnalyzerService = operationResultAnalyzerService;
     }
 
+    public void setDiffEngine(DiffEngine diffEngine) {
+        this.diffEngine = Objects.requireNonNull(diffEngine, "diffEngine must not be null");
+    }
+
+    public void setDiffFormatter(DiffFormatter diffFormatter) {
+        this.diffFormatter = Objects.requireNonNull(diffFormatter, "diffFormatter must not be null");
+    }
+
+    public void setDiffOptions(DiffOptions diffOptions) {
+        this.diffOptions = Objects.requireNonNull(diffOptions, "diffOptions must not be null");
+    }
+
+    public void setDiffOnFailure(boolean diffOnFailure) {
+        this.diffOnFailure = diffOnFailure;
+    }
+
     @Override
     public final <T, E extends Throwable> T execute(OperationLogCallback<T, E> operationLogCallback) throws E {
         Assert.notNull(operationLogCallback, "Callback instance must not be null");
@@ -100,39 +129,36 @@ public class OperationLogTemplate implements OperationLogOperations {
 
     @SuppressWarnings("unchecked")
     protected <T, E extends Throwable> T doExecute(OperationLogCallback<T, E> operationLogCallback) throws E {
-
         OperationLogContext context = bind();
-
-        preProcessBeforeTargetExecution(operationLogCallback);
-
         E targetThrowable = null;
         T result = null;
         StopWatch stopWatch = new StopWatch();
+        boolean preProcessCompleted = false;
         try {
-            stopWatch.start();
-            result = operationLogCallback.doWithOperationLog(context);
-        } catch (Throwable e) {
-            targetThrowable = (E) e;
-        } finally {
-            stopWatch.stop();
-        }
+            preProcessBeforeTargetExecution(operationLogCallback, context);
+            preProcessCompleted = true;
 
-        try {
-            postProcessAfterTargetExecution(new MethodInvocationResult(operationLogCallback, result, targetThrowable, stopWatch));
+            stopWatch.start();
+            try {
+                result = operationLogCallback.doWithOperationLog(context);
+            } catch (Throwable ex) {
+                targetThrowable = (E) ex;
+            } finally {
+                stopWatch.stop();
+            }
         } finally {
             unBind();
         }
 
-        if (Objects.nonNull(targetThrowable)) {
-            throw targetThrowable;
+        if (preProcessCompleted) {
+            postProcessSafely(new MethodInvocationResult(operationLogCallback, result, targetThrowable, stopWatch), context);
         }
 
+        if (targetThrowable != null) {
+            throw targetThrowable;
+        }
         return result;
     }
-
-    // +------------------------------------------------+
-    // |               private methods                  |
-    // +------------------------------------------------+
 
     private OperationLogContext bind() {
         OperationLogContext parent = OperationLogSynchronizationManager.getContext();
@@ -145,78 +171,137 @@ public class OperationLogTemplate implements OperationLogOperations {
         OperationLogSynchronizationManager.clear();
     }
 
-    private <T, E extends Throwable> void preProcessBeforeTargetExecution(OperationLogCallback<T, E> operationLogCallback) {
-        BizCategory bizCategory = null;
-        String bizTarget = null;
-        Object bizNo = null;
+    private <T, E extends Throwable> void preProcessBeforeTargetExecution(OperationLogCallback<T, E> callback,
+                                                                           OperationLogContext context) {
+        OperationLogInfo info;
         Object previousContent = null;
-        OperationLogInfo operationLogInfo = null;
-        if (operationLogCallback instanceof MethodInvocationOperationLogCallback) {
-            MethodInvocation invocation = ((MethodInvocationOperationLogCallback<?, ?>) operationLogCallback).getInvocation();
-            @SuppressWarnings("unchecked")
-            final Map<String, Object> operationLogAnnotationAttrMap =
-                    (Map<String, Object>) operationLogAnnotationAttributeMapParser.parse(invocation.getMethod());
-            bizCategory = (BizCategory) operationLogAnnotationAttrMap.get(BIZ_CATEGORY);
-            bizTarget = (String) bizAttributeBasedSpExprParser.parse(
-                    new ParsableBizInfo(invocation, null, (String) operationLogAnnotationAttrMap.get(BIZ_TARGET)));
-            bizNo = (String) bizAttributeBasedSpExprParser.parse(
-                    new ParsableBizInfo(invocation, null, (String) operationLogAnnotationAttrMap.get(BIZ_NO)));
-            String diffSelector = (String) operationLogAnnotationAttrMap.get(DIFF_SELECTOR);
-            operationLogInfo = new OperationLogInfo(bizCategory, bizTarget, bizNo, diffSelector);
-            if (BizCategory.UPDATE == bizCategory && StringUtils.isNotEmpty(diffSelector)) {
-                previousContent = prepareDiff(diffSelector, bizNo);
+        boolean hasPrevious = false;
+
+        if (callback instanceof MethodInvocationOperationLogCallback<?, ?> methodCallback) {
+            MethodInvocation invocation = methodCallback.getInvocation();
+            Class<?> targetClass = invocation.getThis() != null ? ClassUtils.getUserClass(invocation.getThis()) : invocation.getMethod().getDeclaringClass();
+            OperationLogMetadata metadata = annotationParser.parse(invocation.getMethod(), targetClass);
+            if (metadata == null) {
+                throw new IllegalStateException("Missing @OperationLog annotation on method: " + invocation.getMethod());
             }
-        } else if (operationLogCallback instanceof SimpleOperationLogCallback<?, ?> simpleOperationLogCallback) {
-            bizCategory = simpleOperationLogCallback.getBizCategory();
-            bizTarget = simpleOperationLogCallback.getBizTarget();
-            bizNo = simpleOperationLogCallback.getBizNo();
-            UnaryOperator<Object> diffSelector = simpleOperationLogCallback.getDiffSelector();
-            operationLogInfo = new OperationLogInfo(bizCategory, bizTarget, bizNo, diffSelector);
-            previousContent = diffSelector.apply(bizNo);
+            BizCategory bizCategory = metadata.bizCategory();
+            String bizTargetExpr = metadata.bizTarget();
+            String bizTarget = spExprParser.referencesResult(bizTargetExpr)
+                    ? null
+                    : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizTargetExpr));
+            String bizNoExpr = metadata.bizNo();
+            String bizNo = spExprParser.referencesResult(bizNoExpr)
+                    ? null
+                    : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizNoExpr));
+            DiffSpec diffSpec = DiffSpec.declarative(metadata.before(), metadata.after(), metadata.ignoreFields());
+            info = new OperationLogInfo(bizCategory, bizTarget, bizTargetExpr, bizNo, bizNoExpr, diffSpec);
+
+            if (diffOptions.enabled() && StringUtils.isNotBlank(diffSpec.getBeforeExpr())) {
+                previousContent = evalBeforeSafely(invocation, diffSpec.getBeforeExpr());
+                hasPrevious = true;
+            }
+        } else if (callback instanceof SimpleOperationLogCallback<?, ?> simpleCallback) {
+            DiffSpec diffSpec = simpleCallback.getDiffSpec();
+            String bizNo = simpleCallback.getBizNo() == null ? null : String.valueOf(simpleCallback.getBizNo());
+            info = new OperationLogInfo(
+                    simpleCallback.getBizCategory(),
+                    simpleCallback.getBizTarget(),
+                    bizNo,
+                    null,
+                    diffSpec
+            );
+            Supplier<Object> beforeSupplier = diffSpec.getBeforeSupplier();
+            if (diffOptions.enabled() && beforeSupplier != null) {
+                previousContent = invokeSupplierSafely(beforeSupplier);
+                hasPrevious = true;
+            }
         } else {
-            throw new IllegalStateException("Unsupported OperationLogCallback");
+            throw new IllegalStateException("Unsupported OperationLogCallback: " + callback.getClass().getName());
         }
 
-        final OperationLogContext operationLogContext = OperationLogSynchronizationManager.getContext();
-        operationLogContext.setAttribute(OPERATION_LOG_INFO, operationLogInfo);
-        operationLogContext.setAttribute(PREVIOUS_CONTENT, previousContent);
+        context.setAttribute(OPERATION_LOG_INFO, info);
+        if (hasPrevious) {
+            context.setAttribute(PREVIOUS_CONTENT, previousContent);
+        }
     }
 
-    private void postProcessAfterTargetExecution(MethodInvocationResult methodInvocationResult) {
-        final LogRecord logRecord = encapsulateLogRecord(methodInvocationResult);
-        logRecordPersistenceService.doLogRecordPersistence(logRecord);
+    private void postProcessSafely(MethodInvocationResult invocationResult, OperationLogContext context) {
+        try {
+            LogRecord logRecord = encapsulateLogRecord(invocationResult, context);
+            if (logRecordPersistenceService != null) {
+                logRecordPersistenceService.persist(logRecord);
+            }
+        } catch (Throwable ex) {
+            // Never let operation-log persistence failures mask the original business exception or break the call.
+            logger.error("Failed to record or persist operation log: {}", ex.getMessage(), ex);
+        }
     }
 
-    @SuppressWarnings({"all"})
-    private LogRecord encapsulateLogRecord(MethodInvocationResult methodInvocationResult) {
-        Object result = methodInvocationResult.getResult();
-        StopWatch performance = methodInvocationResult.getPerformance();
-        Throwable throwable = methodInvocationResult.getThrowable();
-        final OperationLogContext operationLogContext = OperationLogSynchronizationManager.getContext();
-        OperationLogInfo operationLogInfo = (OperationLogInfo) operationLogContext.getAttribute(OPERATION_LOG_INFO);
-        Object previousContent = operationLogContext.getAttribute(PREVIOUS_CONTENT);
-        Object currentContent = null;
-        Object diffSelector = operationLogInfo.getDiffSelector();
-        if (diffSelector instanceof String selector && StringUtils.isNotBlank(selector)) {
-            currentContent = prepareDiff(selector, operationLogInfo.getBizNo());
-        } else if (diffSelector instanceof UnaryOperator selector) {
-            currentContent = selector.apply(operationLogInfo.getBizNo());
+    private LogRecord encapsulateLogRecord(MethodInvocationResult invocationResult, OperationLogContext context) {
+        Object result = invocationResult.getResult();
+        Throwable throwable = invocationResult.getThrowable();
+        StopWatch performance = invocationResult.getPerformance();
+        MethodInvocation invocation = invocationResult.getMethodInvocation();
+
+        OperationLogInfo info = (OperationLogInfo) context.getAttribute(OPERATION_LOG_INFO);
+        boolean isSuccess = isSuccess(throwable, result);
+
+        // Support deferred #result-based bizTarget / bizNo evaluation (e.g. CREATE returning generated ID).
+        String bizTarget = info.getBizTarget();
+        if (bizTarget == null && invocation != null && spExprParser.referencesResult(info.getBizTargetExpr()) && throwable == null) {
+            Object resolved = spExprParser.parseExpression(invocation, result, true, info.getBizTargetExpr());
+            bizTarget = resolved == null ? null : String.valueOf(resolved);
+        }
+        String bizNo = info.getBizNo();
+        if (bizNo == null && invocation != null && spExprParser.referencesResult(info.getBizNoExpr()) && throwable == null) {
+            Object resolved = spExprParser.parseExpression(invocation, result, true, info.getBizNoExpr());
+            bizNo = resolved == null ? null : String.valueOf(resolved);
+        }
+
+        Object previousContent = diffOptions.enabled() ? context.getAttribute(PREVIOUS_CONTENT) : null;
+        Object currentContent = diffOptions.enabled() ? context.getAttribute(CURRENT_CONTENT) : null;
+        boolean explicitAfter = Boolean.TRUE.equals(context.getAttribute(HAS_CURRENT_CONTENT));
+
+        DiffSpec diffSpec = info.getDiffSpec();
+        boolean shouldEvaluateAfter = diffOptions.enabled() && !explicitAfter && (isSuccess || diffOnFailure);
+        if (shouldEvaluateAfter) {
+            if (invocation != null && StringUtils.isNotBlank(diffSpec.getAfterExpr())) {
+                currentContent = evalAfterSafely(invocation, result, throwable == null, diffSpec.getAfterExpr());
+            } else {
+                Function<Object, Object> afterFunction = diffSpec.getAfterFunction();
+                if (afterFunction != null) {
+                    currentContent = invokeAfterFunctionSafely(afterFunction, result);
+                }
+            }
+        }
+
+        List<FieldDiff> contentDiff = Collections.emptyList();
+        String contentDiffText = "";
+        boolean shouldDiff = diffOptions.enabled()
+                && (isSuccess || diffOnFailure)
+                && (previousContent != null || currentContent != null);
+        if (shouldDiff) {
+            contentDiff = computeDiffSafely(previousContent, currentContent, diffSpec);
+            contentDiffText = formatDiffSafely(contentDiff);
         }
 
         Operator operator = getOperator();
-        boolean isSuccess = analyzeOperationResult(throwable, result);
-        String requestMapping = Optional.ofNullable(methodInvocationResult.getMethodInvocation())
+        Class<?> targetClass = (invocation != null && invocation.getThis() != null)
+                ? ClassUtils.getUserClass(invocation.getThis())
+                : null;
+        String requestMapping = Optional.ofNullable(invocation)
                 .map(MethodInvocation::getMethod)
-                .map(mtd -> (String) requestMappingParser.parse(mtd))
+                .map(method -> requestMappingParser.parse(method, targetClass))
                 .orElse(null);
 
         return LogRecord.builder()
-                .withBizNo(String.valueOf(operationLogInfo.getBizNo()))
-                .withOperationCategory(operationLogInfo.getBizCategory())
-                .withOperationTarget(operationLogInfo.getBizTarget())
+                .withBizNo(bizNo)
+                .withOperationCategory(info.getBizCategory())
+                .withOperationTarget(bizTarget)
                 .withPreviousContent(previousContent)
                 .withCurrentContent(currentContent)
-                .withContentDiff(doDiff(previousContent, currentContent))
+                .withContentDiff(contentDiff)
+                .withContentDiffText(contentDiffText)
                 .withTenant(this.tenant)
                 .withOperatorId(operator.getOperatorId())
                 .withOperatorName(operator.getOperatorName())
@@ -227,53 +312,79 @@ public class OperationLogTemplate implements OperationLogOperations {
                 .build();
     }
 
-    private Operator getOperator() {
-        return Optional.ofNullable(operatorService.getOperator())
-                .orElse(new Operator());
-    }
-
-    private boolean analyzeOperationResult(Throwable throwable, Object result) {
-        return operationResultAnalyzerService.analyzeOperationResult(throwable, result);
-    }
-
-    private Object prepareDiff(String diffSelector, Object bizNo) {
-        Object content = null;
+    @Nullable
+    private Object evalBeforeSafely(MethodInvocation invocation, String expr) {
         try {
-            DiffSelectorMethod diffSelectorMethod = DiffSelectorRegistry.getInstance().getDiffSelectorMethod(diffSelector);
-            if (Objects.isNull(diffSelectorMethod)) {
-                logger.warn("No matching DiffSelectorMethod instance found, diff-selector = {}", diffSelector);
-                return content;
-            }
-            Method invocableMethod = diffSelectorMethod.getMethod();
-            Object invocableTarget = diffSelectorMethod.getBean();
-            MethodParameter invocableMethodParameter = diffSelectorMethod.getMethodParameter();
-            Class<?> bizNoClazz = invocableMethodParameter.getParameter().getType();
-            Object convertedBizNo = convertBizNoIfNecessary(bizNo, bizNoClazz);
-            ReflectionUtils.makeAccessible(invocableMethod);
-            content = ReflectionUtils.invokeMethod(invocableMethod, invocableTarget, convertedBizNo);
-        } catch (RuntimeException e) {
-            // Ignore
+            return spExprParser.parseExpression(invocation, null, false, expr);
+        } catch (RuntimeException ex) {
+            logger.warn("Failed to evaluate before snapshot expression '{}': {}", expr, ex.getMessage(), ex);
+            return null;
         }
-        return content;
     }
 
-    private Map<String, Map<String, Object>> doDiff(Object base, Object modified) {
-        DiffNode root = ObjectDifferBuilder.buildDefault().compare(base, modified);
-        DiffMapVisitor diffMapVisitor = new DiffMapVisitor(base, modified);
-        root.visit(diffMapVisitor);
-        return diffMapVisitor.getDiffMap();
+    @Nullable
+    private Object evalAfterSafely(MethodInvocation invocation, @Nullable Object result, boolean hasResult, String expr) {
+        try {
+            return spExprParser.parseExpression(invocation, result, hasResult, expr);
+        } catch (RuntimeException ex) {
+            logger.warn("Failed to evaluate after snapshot expression '{}': {}", expr, ex.getMessage(), ex);
+            return null;
+        }
     }
 
-    private Object convertBizNoIfNecessary(Object bizNo, Class<?> bizNoClazz) {
-        if (conversionService.canConvert(bizNoClazz, bizNoClazz)) {
-            try {
-                return conversionService.convert(bizNo, bizNoClazz);
-            } catch (ConversionFailedException e) {
-                logger.warn("BizNo convert failed, from {} to {}", bizNo.getClass(), bizNoClazz);
-            }
-        } else {
-            logger.warn("ConversionService can not convert this bizNo, bizNo = {}", bizNo);
+    @Nullable
+    private Object invokeSupplierSafely(Supplier<Object> supplier) {
+        try {
+            return supplier.get();
+        } catch (RuntimeException ex) {
+            logger.warn("Failed to invoke before snapshot supplier: {}", ex.getMessage(), ex);
+            return null;
         }
-        return bizNo;
+    }
+
+    @Nullable
+    private Object invokeAfterFunctionSafely(Function<Object, Object> function, @Nullable Object result) {
+        try {
+            return function.apply(result);
+        } catch (RuntimeException ex) {
+            logger.warn("Failed to invoke after snapshot function: {}", ex.getMessage(), ex);
+            return null;
+        }
+    }
+
+    private List<FieldDiff> computeDiffSafely(@Nullable Object previousContent,
+                                              @Nullable Object currentContent,
+                                              DiffSpec diffSpec) {
+        try {
+            DiffOptions effectiveOptions = diffOptions.mergeIgnoreFields(diffSpec.getIgnoreFields());
+            return diffEngine.diff(previousContent, currentContent, effectiveOptions);
+        } catch (RuntimeException ex) {
+            logger.warn("Failed to compute operation log diff: {}", ex.getMessage(), ex);
+            return Collections.emptyList();
+        }
+    }
+
+    private String formatDiffSafely(List<FieldDiff> diffs) {
+        if (diffs == null || diffs.isEmpty()) {
+            return "";
+        }
+        try {
+            return diffFormatter.format(diffs);
+        } catch (RuntimeException ex) {
+            logger.warn("Failed to format operation log diff: {}", ex.getMessage(), ex);
+            return "";
+        }
+    }
+
+    private Operator getOperator() {
+        return Optional.ofNullable(operatorService)
+                .map(OperatorService::getOperator)
+                .orElseGet(Operator::new);
+    }
+
+    private boolean isSuccess(@Nullable Throwable throwable, @Nullable Object result) {
+        return operationResultAnalyzerService == null
+                ? throwable == null
+                : operationResultAnalyzerService.isSuccess(throwable, result);
     }
 }

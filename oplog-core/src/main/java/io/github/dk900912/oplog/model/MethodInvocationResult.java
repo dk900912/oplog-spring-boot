@@ -6,6 +6,9 @@ import org.aopalliance.intercept.MethodInvocation;
 import org.springframework.util.StopWatch;
 
 /**
+ * Encapsulates the outcome of an intercepted method or callback invocation, including
+ * its return value, thrown exception (if any), and measured execution timing.
+ *
  * @author dukui
  */
 public class MethodInvocationResult {

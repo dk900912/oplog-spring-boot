@@ -3,6 +3,8 @@ package io.github.dk900912.oplog.model;
 import java.util.StringJoiner;
 
 /**
+ * Value object representing the actor who performed an audited operation.
+ *
  * @author dukui
  */
 public class Operator {

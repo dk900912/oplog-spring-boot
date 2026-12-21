@@ -13,5 +13,5 @@ public interface OperationResultAnalyzerService {
      * @param result the execution result of target method
      * @return true - success, false - failure
      */
-    boolean analyzeOperationResult(Throwable throwable, Object result);
+    boolean isSuccess(Throwable throwable, Object result);
 }

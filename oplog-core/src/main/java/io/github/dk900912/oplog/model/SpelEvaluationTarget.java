@@ -3,9 +3,12 @@ package io.github.dk900912.oplog.model;
 import org.aopalliance.intercept.MethodInvocation;
 
 /**
+ * Input carrier passed to SpEL-based parsers containing the intercepted invocation,
+ * the optional return value, and the raw expression or literal target string.
+ *
  * @author dukui
  */
-public class ParsableBizInfo {
+public class SpelEvaluationTarget {
 
     private MethodInvocation methodInvocation;
 
@@ -13,7 +16,7 @@ public class ParsableBizInfo {
 
     private String originParsableTarget;
 
-    public ParsableBizInfo(MethodInvocation methodInvocation, Object result, String originParsableTarget) {
+    public SpelEvaluationTarget(MethodInvocation methodInvocation, Object result, String originParsableTarget) {
         this.methodInvocation = methodInvocation;
         this.result = result;
         this.originParsableTarget = originParsableTarget;
@@ -35,7 +38,7 @@ public class ParsableBizInfo {
         this.result = result;
     }
 
-    public Object getOriginParsableTarget() {
+    public String getOriginParsableTarget() {
         return originParsableTarget;
     }
 

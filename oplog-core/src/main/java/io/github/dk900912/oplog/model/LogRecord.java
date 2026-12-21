@@ -1,10 +1,19 @@
 package io.github.dk900912.oplog.model;
 
+import io.github.dk900912.oplog.support.diff.FieldDiff;
+
 import java.time.LocalDateTime;
-import java.util.Map;
+import java.util.Collections;
+import java.util.List;
 import java.util.StringJoiner;
 
 /**
+ * Immutable-style audit log record produced for each {@code @OperationLog} invocation or
+ * {@link io.github.dk900912.oplog.support.OperationLogTemplate#execute} call.
+ * <p>
+ * Its {@link #toString()} intentionally omits {@code previousContent} and {@code currentContent}
+ * so raw snapshots are not leaked into application logs.
+ *
  * @author dukui
  */
 public class LogRecord {
@@ -17,18 +26,6 @@ public class LogRecord {
 
     private String operatorName;
 
-    /**
-     * <pre>
-     * public static String getRealClientIp(HttpServletRequest request) {
-     *     String xForwardedFor = request.getHeader("X-Forwarded-For");
-     *     if (!StringUtils.isBlank(xForwardedFor)) {
-     *         return xForwardedFor.split(",")[0].trim();
-     *     }
-     *     String nginxHeader = request.getHeader("X-Real-IP");
-     *     return StringUtils.isBlank(nginxHeader) ? request.getRemoteAddr() : nginxHeader;
-     * }
-     * </pre>
-     */
     private String operatorIp;
 
     private String operationTarget;
@@ -39,12 +36,6 @@ public class LogRecord {
 
     private boolean operationResult;
 
-    /**
-     * <li> {@link org.springframework.web.bind.annotation.GetMapping#path()}
-     * <li> {@link org.springframework.web.bind.annotation.PostMapping#path()}
-     * <li> {@link org.springframework.web.bind.annotation.PutMapping#path()}
-     * <li> {@link org.springframework.web.bind.annotation.DeleteMapping#path()}
-     */
     private String requestMapping;
 
     private LocalDateTime operationTime;
@@ -55,7 +46,9 @@ public class LogRecord {
 
     private Object currentContent;
 
-    private Map<String, Map<String, Object>> contentDiff;
+    private List<FieldDiff> contentDiff = Collections.emptyList();
+
+    private String contentDiffText;
 
     public String getOperationLogId() {
         return operationLogId;
@@ -183,17 +176,28 @@ public class LogRecord {
         return this;
     }
 
-    public Map<String, Map<String, Object>> getContentDiff() {
+    public List<FieldDiff> getContentDiff() {
         return contentDiff;
     }
 
-    public void setContentDiff(Map<String, Map<String, Object>> contentDiff) {
-        this.contentDiff = contentDiff;
+    public LogRecord setContentDiff(List<FieldDiff> contentDiff) {
+        this.contentDiff = contentDiff == null ? Collections.emptyList() : contentDiff;
+        return this;
+    }
+
+    public String getContentDiffText() {
+        return contentDiffText;
+    }
+
+    public LogRecord setContentDiffText(String contentDiffText) {
+        this.contentDiffText = contentDiffText;
+        return this;
     }
 
     @Override
     public String toString() {
         return new StringJoiner(", ", "[", "]")
+                .add("operationLogId='" + operationLogId + "'")
                 .add("tenant='" + tenant + "'")
                 .add("operatorId='" + operatorId + "'")
                 .add("operatorName='" + operatorName + "'")
@@ -203,9 +207,10 @@ public class LogRecord {
                 .add("operationCategory='" + operationCategory + "'")
                 .add("bizNo='" + bizNo + "'")
                 .add("operationResult='" + operationResult + "'")
+                .add("operationTime='" + operationTime + "'")
                 .add("targetExecutionTime='" + targetExecutionTime + "'")
-                .add("previousContent='" + previousContent + "'")
-                .add("currentContent='" + currentContent + "'")
+                .add("contentDiff=" + contentDiff)
+                .add("contentDiffText='" + contentDiffText + "'")
                 .toString();
     }
 
@@ -243,10 +248,11 @@ public class LogRecord {
 
         private Object currentContent;
 
-        private Map<String, Map<String, Object>> contentDiff;
+        private List<FieldDiff> contentDiff = Collections.emptyList();
 
-        private LogRecordBuilder() {
-        }
+        private String contentDiffText;
+
+        private LogRecordBuilder() {}
 
         public LogRecordBuilder withOperationLogId(String operationLogId) {
             this.operationLogId = operationLogId;
@@ -318,30 +324,34 @@ public class LogRecord {
             return this;
         }
 
-        public LogRecordBuilder withContentDiff(Map<String, Map<String, Object>> contentDiff) {
-            this.contentDiff = contentDiff;
+        public LogRecordBuilder withContentDiff(List<FieldDiff> contentDiff) {
+            this.contentDiff = contentDiff == null ? Collections.emptyList() : contentDiff;
+            return this;
+        }
+
+        public LogRecordBuilder withContentDiffText(String contentDiffText) {
+            this.contentDiffText = contentDiffText;
             return this;
         }
 
         public LogRecord build() {
-            LogRecord logRecord = new LogRecord();
-            logRecord.setOperationLogId(operationLogId);
-            logRecord.setTenant(tenant);
-            logRecord.setOperatorId(operatorId);
-            logRecord.setOperatorName(operatorName);
-            logRecord.setOperatorIp(operatorIp);
-            logRecord.setOperationCategory(operationCategory);
-            logRecord.setBizNo(bizNo);
-            logRecord.setOperationTarget(operationTarget);
-            logRecord.setRequestMapping(requestMapping);
-            logRecord.setOperationResult(operationResult);
-            logRecord.setOperationTime(operationTime);
-            logRecord.setTargetExecutionTime(targetExecutionTime);
-            logRecord.setPreviousContent(previousContent);
-            logRecord.setCurrentContent(currentContent);
-            logRecord.setContentDiff(contentDiff);
-            return logRecord;
+            return new LogRecord()
+                    .setOperationLogId(operationLogId)
+                    .setTenant(tenant)
+                    .setOperatorId(operatorId)
+                    .setOperatorName(operatorName)
+                    .setOperatorIp(operatorIp)
+                    .setOperationCategory(operationCategory)
+                    .setBizNo(bizNo)
+                    .setOperationTarget(operationTarget)
+                    .setRequestMapping(requestMapping)
+                    .setOperationResult(operationResult)
+                    .setOperationTime(operationTime)
+                    .setTargetExecutionTime(targetExecutionTime)
+                    .setPreviousContent(previousContent)
+                    .setCurrentContent(currentContent)
+                    .setContentDiff(contentDiff)
+                    .setContentDiffText(contentDiffText);
         }
     }
-
 }

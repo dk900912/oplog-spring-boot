@@ -7,7 +7,7 @@
     <groupId>io.github.dk900912</groupId>
     <artifactId>oplog-spring-boot</artifactId>
     <packaging>pom</packaging>
-    <version>1.4.2</version>
+    <version>2.0.0</version>
 
     <name>oplog-spring-boot</name>
     <description>spring boot support for operation log</description>
@@ -42,14 +42,16 @@
 
     <properties>
         <oplog.version>${project.version}</oplog.version>
-        <spring-boot.version>3.1.1</spring-boot.version>
-        <spring.version>6.0.10</spring.version>
+        <spring-boot.version>3.5.16</spring-boot.version>
+        <spring-boot-web-test.artifact>spring-boot-starter-web</spring-boot-web-test.artifact>
+        <jspecify.version>1.0.0</jspecify.version>
         <commons-lang3.version>3.12.0</commons-lang3.version>
         <commons-collections4.version>4.4</commons-collections4.version>
         <slf4j.version>2.0.7</slf4j.version>
-        <java-object-diff.version>0.95</java-object-diff.version>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
+        <maven.compiler.release>17</maven.compiler.release>
+        <maven.compiler.parameters>true</maven.compiler.parameters>
         <java.version>17</java.version>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
@@ -80,9 +82,9 @@
                 <scope>import</scope>
             </dependency>
             <dependency>
-                <groupId>org.springframework</groupId>
-                <artifactId>spring-webmvc</artifactId>
-                <version>${spring.version}</version>
+                <groupId>org.jspecify</groupId>
+                <artifactId>jspecify</artifactId>
+                <version>${jspecify.version}</version>
             </dependency>
             <dependency>
                 <groupId>org.apache.commons</groupId>
@@ -99,13 +101,18 @@
                 <artifactId>slf4j-api</artifactId>
                 <version>${slf4j.version}</version>
             </dependency>
-            <dependency>
-                <groupId>de.danielbechler</groupId>
-                <artifactId>java-object-diff</artifactId>
-                <version>${java-object-diff.version}</version>
-            </dependency>
         </dependencies>
     </dependencyManagement>
+
+    <profiles>
+        <profile>
+            <id>boot4</id>
+            <properties>
+                <spring-boot.version>4.0.11</spring-boot.version>
+                <spring-boot-web-test.artifact>spring-boot-starter-webmvc</spring-boot-web-test.artifact>
+            </properties>
+        </profile>
+    </profiles>
 
     <distributionManagement>
         <snapshotRepository>

@@ -1,0 +1,407 @@
+package io.github.dk900912.oplog.autoconfigure;
+
+import io.github.dk900912.oplog.advisor.OperationLogPointcutAdvisor;
+import io.github.dk900912.oplog.annotation.OperationLog;
+import io.github.dk900912.oplog.model.BizCategory;
+import io.github.dk900912.oplog.model.LogRecord;
+import io.github.dk900912.oplog.model.Operator;
+import io.github.dk900912.oplog.service.LogRecordPersistenceService;
+import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
+import io.github.dk900912.oplog.service.OperatorService;
+import io.github.dk900912.oplog.support.OperationLogTemplate;
+import io.github.dk900912.oplog.support.diff.ChangeType;
+import io.github.dk900912.oplog.support.diff.DiffEngine;
+import io.github.dk900912.oplog.support.diff.DiffFormatter;
+import io.github.dk900912.oplog.support.diff.FieldDiff;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.AutoConfigurations;
+import org.springframework.boot.autoconfigure.aop.AopAutoConfiguration;
+import org.springframework.boot.test.context.FilteredClassLoader;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class OperationLogAutoConfigurationTest {
+
+    private final ApplicationContextRunner contextRunner = new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(AopAutoConfiguration.class, OperationLogAutoConfiguration.class));
+
+    @Test
+    void shouldApplyAllDiffPropertiesEndToEndAndIgnoreConfiguredFields() {
+        contextRunner
+                .withPropertyValues(
+                        "spring.oplog.tenant=billing",
+                        "spring.oplog.advisor.order=10",
+                        "spring.oplog.diff.mode=TOP_LEVEL",
+                        "spring.oplog.diff.treat-null-as-empty=false",
+                        "spring.oplog.diff.max-string-length=5",
+                        "spring.oplog.diff.ignore-fields=updateTime,version"
+                )
+                .withUserConfiguration(PropertyBehaviorConfig.class)
+                .run(context -> {
+                    assertThat(context.getBean(OperationLogPointcutAdvisor.class).getOrder()).isEqualTo(10);
+                    RichService service = context.getBean(RichService.class);
+                    InMemoryPersistence persistence = context.getBean(InMemoryPersistence.class);
+
+                    service.update(1L, new RichDto("123456789", "t2", 2, "", new Nested("sh")));
+
+                    LogRecord record = persistence.records.get(0);
+                    assertThat(record.getTenant()).isEqualTo("billing");
+                    assertThat(record.getContentDiff()).extracting(FieldDiff::path)
+                            .containsExactlyInAnyOrder("title", "note", "nested");
+                    assertThat(record.getContentDiff()).anySatisfy(d -> {
+                        assertThat(d.path()).isEqualTo("title");
+                        assertThat(d.after()).isEqualTo("12345...");
+                    });
+                    assertThat(record.getContentDiff()).anySatisfy(d -> {
+                        assertThat(d.path()).isEqualTo("note");
+                        assertThat(d.changeType()).isEqualTo(ChangeType.ADDED);
+                    });
+                });
+    }
+
+    @Test
+    void shouldCoexistWithUserEnableOperationLogAndSupportPartialYamlOverride() {
+        // Auto-configuration must NOT shadow user's @EnableOperationLog(tenant="demo", order=77)
+        // even when AnnotationConfig is registered BEFORE DefaultOperatorConfig!
+        contextRunner
+                .withUserConfiguration(AnnotationConfig.class, DefaultOperatorConfig.class)
+                .run(context -> {
+                    assertThat(context.getBean(OperationLogPointcutAdvisor.class).getOrder()).isEqualTo(77);
+                    OrderService service = context.getBean(OrderService.class);
+                    InMemoryPersistence persistence = context.getBean(InMemoryPersistence.class);
+                    service.updateOrder(3L, "done");
+
+                    LogRecord record = persistence.records.get(0);
+                    assertThat(record.getTenant()).isEqualTo("demo");
+                    // DefaultOperatorService fallback
+                    assertThat(record.getOperatorId()).isEqualTo("SYSTEM");
+                    assertThat(record.getOperatorName()).isEqualTo("system");
+                });
+
+        // Partial override: YAML sets tenant only (order kept from annotation)
+        contextRunner
+                .withPropertyValues("spring.oplog.tenant=yaml-tenant")
+                .withUserConfiguration(DefaultOperatorConfig.class, AnnotationConfig.class)
+                .run(context -> {
+                    assertThat(context.getBean(OperationLogPointcutAdvisor.class).getOrder()).isEqualTo(77);
+                    context.getBean(OrderService.class).updateOrder(4L, "done");
+                    assertThat(context.getBean(InMemoryPersistence.class).records.get(0).getTenant())
+                            .isEqualTo("yaml-tenant");
+                });
+    }
+
+    @Test
+    void shouldExecuteEndToEndDeclarativeDiffWithAopProxyEvenWithoutSpringWeb() {
+        contextRunner
+                .withClassLoader(new FilteredClassLoader("org.springframework.web"))
+                .withUserConfiguration(SampleAppConfig.class)
+                .run(context -> {
+                    OrderService orderService = context.getBean(OrderService.class);
+                    InMemoryPersistence persistence = context.getBean(InMemoryPersistence.class);
+
+                    orderService.updateOrder(5L, "paid");
+
+                    assertThat(persistence.records).hasSize(1);
+                    LogRecord record = persistence.records.get(0);
+                    assertThat(record.getBizNo()).isEqualTo("5");
+                    assertThat(record.getOperatorId()).isEqualTo("u1");
+                    assertThat(record.getOperatorName()).isEqualTo("Bob");
+                    assertThat(record.getOperationCategory()).isEqualTo(BizCategory.UPDATE);
+                    assertThat(record.getOperationTarget()).isEqualTo("ORDER");
+                    assertThat(record.isOperationResult()).isTrue();
+                    assertThat(record.getRequestMapping()).isNull();
+                    assertThat(record.getContentDiff()).hasSize(1);
+                    assertThat(record.getContentDiffText()).contains("status").contains("unpaid").contains("paid");
+                });
+    }
+
+    @Test
+    void shouldSupportJdkDynamicProxyWithAnnotationOnImplementationClass() {
+        contextRunner
+                .withUserConfiguration(JdkProxyConfig.class)
+                .run(context -> {
+                    PaymentGateway rawTarget = new PaymentGatewayImpl();
+                    org.springframework.aop.framework.ProxyFactory proxyFactory =
+                            new org.springframework.aop.framework.ProxyFactory(rawTarget);
+                    proxyFactory.setInterfaces(PaymentGateway.class);
+                    proxyFactory.setProxyTargetClass(false);
+                    proxyFactory.addAdvisor(context.getBean(OperationLogPointcutAdvisor.class));
+                    PaymentGateway gateway = (PaymentGateway) proxyFactory.getProxy();
+
+                    InMemoryPersistence persistence = context.getBean(InMemoryPersistence.class);
+
+                    assertThat(org.springframework.aop.support.AopUtils.isJdkDynamicProxy(gateway)).isTrue();
+                    gateway.pay(88L, "SUCCESS");
+
+                    assertThat(persistence.records).hasSize(1);
+                    LogRecord record = persistence.records.get(0);
+                    assertThat(record.getOperationTarget()).isEqualTo("PAYMENT");
+                    assertThat(record.getBizNo()).isEqualTo("88");
+                    assertThat(record.getContentDiff()).hasSize(1);
+                    assertThat(record.getContentDiff().get(0).after()).isEqualTo("SUCCESS");
+                });
+    }
+
+    @Test
+    void shouldDisableAutoConfigurationWhenPropertyIsFalseOrTemplateMissing() {
+        contextRunner
+                .withPropertyValues("spring.oplog.enabled=false")
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(OperationLogTemplate.class);
+                    assertThat(context).doesNotHaveBean(OperationLogPointcutAdvisor.class);
+                    assertThat(context).doesNotHaveBean(DiffEngine.class);
+                    assertThat(context).doesNotHaveBean(DiffFormatter.class);
+                    assertThat(context).doesNotHaveBean(OperatorService.class);
+                });
+
+        contextRunner
+                .withClassLoader(new FilteredClassLoader(OperationLogTemplate.class))
+                .run(context -> assertThat(context).doesNotHaveBean(OperationLogPointcutAdvisor.class));
+    }
+
+    @Test
+    void shouldSkipBeforeSpelWhenDiffDisabledAndInvokeCustomSpiBeansWhenEnabled() {
+        contextRunner
+                .withPropertyValues("spring.oplog.diff.enabled=false")
+                .withUserConfiguration(SampleAppConfig.class)
+                .run(context -> {
+                    OrderRepo repo = context.getBean(OrderRepo.class);
+                    OrderService orderService = context.getBean(OrderService.class);
+                    InMemoryPersistence persistence = context.getBean(InMemoryPersistence.class);
+
+                    orderService.updateOrder(7L, "shipped");
+                    assertThat(repo.calls.get()).isZero();
+                    LogRecord record = persistence.records.get(0);
+                    assertThat(record.getPreviousContent()).isNull();
+                    assertThat(record.getCurrentContent()).isNull();
+                    assertThat(record.getContentDiff()).isEmpty();
+                });
+
+        contextRunner
+                .withUserConfiguration(SampleAppConfig.class, CustomSpiConfig.class)
+                .run(context -> {
+                    CustomSpiConfig.diffCalls.set(0);
+                    CustomSpiConfig.formatterCalls.set(0);
+                    CustomSpiConfig.analyzerCalls.set(0);
+
+                    context.getBean(OrderService.class).updateOrder(9L, "completed");
+                    LogRecord record = context.getBean(InMemoryPersistence.class).records.get(0);
+
+                    assertThat(CustomSpiConfig.diffCalls.get()).isEqualTo(1);
+                    assertThat(CustomSpiConfig.formatterCalls.get()).isEqualTo(1);
+                    assertThat(CustomSpiConfig.analyzerCalls.get()).isEqualTo(1);
+                    assertThat(record.getContentDiffText()).isEqualTo("CUSTOM_FORMATTED");
+                });
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableOperationLog(tenant = "demo", order = 77)
+    static class AnnotationConfig {}
+
+    @Configuration(proxyBeanMethods = false)
+    static class DefaultOperatorConfig {
+        @Bean
+        InMemoryPersistence logRecordPersistenceService() {
+            return new InMemoryPersistence();
+        }
+
+        @Bean
+        OrderRepo orderRepo() {
+            return new OrderRepo();
+        }
+
+        @Bean
+        OrderService orderService() {
+            return new OrderService();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class SampleAppConfig {
+        @Bean
+        OperatorService operatorService() {
+            return () -> new Operator("u1", "Bob");
+        }
+
+        @Bean
+        InMemoryPersistence logRecordPersistenceService() {
+            return new InMemoryPersistence();
+        }
+
+        @Bean
+        OrderRepo orderRepo() {
+            return new OrderRepo();
+        }
+
+        @Bean
+        OrderService orderService() {
+            return new OrderService();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class PropertyBehaviorConfig {
+        @Bean
+        OperatorService operatorService() {
+            return () -> new Operator("u1", "Bob");
+        }
+
+        @Bean
+        InMemoryPersistence logRecordPersistenceService() {
+            return new InMemoryPersistence();
+        }
+
+        @Bean
+        RichRepo richRepo() {
+            return new RichRepo();
+        }
+
+        @Bean
+        RichService richService() {
+            return new RichService();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomSpiConfig {
+        static final AtomicInteger diffCalls = new AtomicInteger();
+        static final AtomicInteger formatterCalls = new AtomicInteger();
+        static final AtomicInteger analyzerCalls = new AtomicInteger();
+
+        @Bean
+        DiffEngine customDiffEngine() {
+            return (before, after, options) -> {
+                diffCalls.incrementAndGet();
+                return List.of(new FieldDiff("f", "f", "F", ChangeType.CHANGED, "a", "b", null, null));
+            };
+        }
+
+        @Bean
+        DiffFormatter customDiffFormatter() {
+            return diffs -> {
+                formatterCalls.incrementAndGet();
+                return "CUSTOM_FORMATTED";
+            };
+        }
+
+        @Bean
+        OperationResultAnalyzerService customAnalyzer() {
+            return (throwable, result) -> {
+                analyzerCalls.incrementAndGet();
+                return throwable == null;
+            };
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class JdkProxyConfig {
+        @Bean
+        OperatorService operatorService() {
+            return () -> new Operator("u2", "Carol");
+        }
+
+        @Bean
+        InMemoryPersistence logRecordPersistenceService() {
+            return new InMemoryPersistence();
+        }
+
+        @Bean
+        PaymentRepo paymentRepo() {
+            return new PaymentRepo();
+        }
+
+        @Bean
+        PaymentGateway paymentGateway() {
+            return new PaymentGatewayImpl();
+        }
+    }
+
+    static class InMemoryPersistence implements LogRecordPersistenceService {
+        final List<LogRecord> records = new ArrayList<>();
+
+        @Override
+        public void persist(LogRecord logRecord) {
+            records.add(logRecord);
+        }
+    }
+
+    public record OrderSnapshot(Long id, String status) {}
+
+    public static class OrderRepo {
+        final AtomicInteger calls = new AtomicInteger();
+
+        public OrderSnapshot findById(Long id) {
+            calls.incrementAndGet();
+            return new OrderSnapshot(id, "unpaid");
+        }
+    }
+
+    public static class OrderService {
+        @OperationLog(
+                bizCategory = BizCategory.UPDATE,
+                bizTarget = "ORDER",
+                bizNo = "#id",
+                before = "@orderRepo.findById(#id)",
+                after = "#result"
+        )
+        public OrderSnapshot updateOrder(Long id, String status) {
+            return new OrderSnapshot(id, status);
+        }
+    }
+
+    public record Nested(String city) {}
+
+    public record RichDto(String title, String updateTime, int version, String note, Nested nested) {}
+
+    public static class RichRepo {
+        public RichDto find(Long id) {
+            return new RichDto("old", "t1", 1, null, new Nested("bj"));
+        }
+    }
+
+    public static class RichService {
+        @OperationLog(
+                bizCategory = BizCategory.UPDATE,
+                bizTarget = "RICH",
+                bizNo = "#id",
+                before = "@richRepo.find(#id)",
+                after = "#result"
+        )
+        public RichDto update(Long id, RichDto req) {
+            return req;
+        }
+    }
+
+    public interface PaymentGateway {
+        PaymentSnapshot pay(Long id, String status);
+    }
+
+    public record PaymentSnapshot(Long id, String status) {}
+
+    public static class PaymentRepo {
+        public PaymentSnapshot find(Long id) {
+            return new PaymentSnapshot(id, "PENDING");
+        }
+    }
+
+    public static class PaymentGatewayImpl implements PaymentGateway {
+        @Override
+        @OperationLog(
+                bizCategory = BizCategory.UPDATE,
+                bizTarget = "PAYMENT",
+                bizNo = "#id",
+                before = "@paymentRepo.find(#id)",
+                after = "#result"
+        )
+        public PaymentSnapshot pay(Long id, String status) {
+            return new PaymentSnapshot(id, status);
+        }
+    }
+}

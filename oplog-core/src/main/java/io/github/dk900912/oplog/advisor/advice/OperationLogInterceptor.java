@@ -10,6 +10,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
+ * AOP Alliance {@link MethodInterceptor} delegating {@link io.github.dk900912.oplog.annotation.OperationLog}
+ * method invocations to an {@link OperationLogOperations} instance.
+ *
  * @author dukui
  */
 public final class OperationLogInterceptor implements MethodInterceptor {

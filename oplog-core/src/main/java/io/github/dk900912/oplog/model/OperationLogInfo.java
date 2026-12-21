@@ -1,11 +1,14 @@
 package io.github.dk900912.oplog.model;
 
-import org.springframework.lang.Nullable;
+import io.github.dk900912.oplog.support.diff.DiffSpec;
+import org.jspecify.annotations.Nullable;
 
 import java.util.StringJoiner;
-import java.util.function.UnaryOperator;
 
 /**
+ * Per-invocation operation log descriptor storing resolved metadata, deferred SpEL
+ * expressions, and the associated {@link DiffSpec}.
+ *
  * @author dukui
  */
 public class OperationLogInfo {
@@ -14,19 +17,34 @@ public class OperationLogInfo {
 
     private String bizTarget;
 
-    private Object bizNo;
+    private String bizTargetExpr;
 
-    /**
-     * <li> In the declarative annotation scenario, DiffSelector is represented by String.
-     * <li> In programmatic scenarios, DiffSelector is represented by {@link UnaryOperator<Object>}.
-     */
-    private Object diffSelector;
+    private String bizNo;
 
-    public OperationLogInfo(BizCategory bizCategory, String bizTarget, Object bizNo, @Nullable Object diffSelector) {
+    private String bizNoExpr;
+
+    private DiffSpec diffSpec;
+
+    public OperationLogInfo(BizCategory bizCategory,
+                            String bizTarget,
+                            @Nullable String bizNo,
+                            @Nullable String bizNoExpr,
+                            @Nullable DiffSpec diffSpec) {
+        this(bizCategory, bizTarget, null, bizNo, bizNoExpr, diffSpec);
+    }
+
+    public OperationLogInfo(BizCategory bizCategory,
+                            @Nullable String bizTarget,
+                            @Nullable String bizTargetExpr,
+                            @Nullable String bizNo,
+                            @Nullable String bizNoExpr,
+                            @Nullable DiffSpec diffSpec) {
         this.bizCategory = bizCategory;
         this.bizTarget = bizTarget;
+        this.bizTargetExpr = bizTargetExpr;
         this.bizNo = bizNo;
-        this.diffSelector = diffSelector;
+        this.bizNoExpr = bizNoExpr;
+        this.diffSpec = diffSpec == null ? DiffSpec.empty() : diffSpec;
     }
 
     public BizCategory getBizCategory() {
@@ -45,20 +63,36 @@ public class OperationLogInfo {
         this.bizTarget = bizTarget;
     }
 
-    public Object getBizNo() {
+    public String getBizTargetExpr() {
+        return bizTargetExpr;
+    }
+
+    public void setBizTargetExpr(String bizTargetExpr) {
+        this.bizTargetExpr = bizTargetExpr;
+    }
+
+    public String getBizNo() {
         return bizNo;
     }
 
-    public void setBizNo(Object bizNo) {
+    public void setBizNo(String bizNo) {
         this.bizNo = bizNo;
     }
 
-    public Object getDiffSelector() {
-        return diffSelector;
+    public String getBizNoExpr() {
+        return bizNoExpr;
     }
 
-    public void setDiffSelector(Object diffSelector) {
-        this.diffSelector = diffSelector;
+    public void setBizNoExpr(String bizNoExpr) {
+        this.bizNoExpr = bizNoExpr;
+    }
+
+    public DiffSpec getDiffSpec() {
+        return diffSpec;
+    }
+
+    public void setDiffSpec(DiffSpec diffSpec) {
+        this.diffSpec = diffSpec == null ? DiffSpec.empty() : diffSpec;
     }
 
     @Override
@@ -67,7 +101,7 @@ public class OperationLogInfo {
                 .add("bizCategory=" + bizCategory)
                 .add("bizTarget=" + bizTarget)
                 .add("bizNo=" + bizNo)
-                .add("diffSelector=" + diffSelector)
+                .add("diffSpec=" + diffSpec)
                 .toString();
     }
 }

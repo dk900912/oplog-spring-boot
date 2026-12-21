@@ -7,11 +7,12 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
+ * Marks a field, accessor method, or record component to be excluded from diff computation.
+ *
  * @author dukui
  */
-@Target(ElementType.METHOD)
+@Target({ElementType.FIELD, ElementType.METHOD, ElementType.RECORD_COMPONENT})
 @Retention(RetentionPolicy.RUNTIME)
 @Documented
-public @interface DiffSelector {
-
+public @interface DiffIgnore {
 }

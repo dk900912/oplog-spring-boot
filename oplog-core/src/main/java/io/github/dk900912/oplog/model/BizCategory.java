@@ -1,6 +1,8 @@
 package io.github.dk900912.oplog.model;
 
 /**
+ * Enumeration of standard business operation categories recorded in {@link LogRecord}.
+ *
  * @author dukui
  */
 public enum BizCategory {

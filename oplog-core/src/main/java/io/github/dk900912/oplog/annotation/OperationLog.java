@@ -4,17 +4,18 @@ import io.github.dk900912.oplog.model.BizCategory;
 
 import java.lang.annotation.Documented;
 import java.lang.annotation.ElementType;
-import java.lang.annotation.Inherited;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
+ * Marks a method (or composed meta-annotation) for declarative operation log recording
+ * and optional before/after state diffing.
+ *
  * @author dukui
  */
-@Target(ElementType.METHOD)
+@Target({ElementType.METHOD, ElementType.ANNOTATION_TYPE})
 @Retention(RetentionPolicy.RUNTIME)
-@Inherited
 @Documented
 public @interface OperationLog {
 
@@ -25,10 +26,23 @@ public @interface OperationLog {
     String bizNo();
 
     /**
-     * see {@link io.github.dk900912.oplog.support.diff.DiffSelectorMethod}
+     * SpEL expression evaluated before target method execution to obtain the previous snapshot.
      * <p>
-     * e.g. "xxx.VpcService#findVpcById(Long)"
+     * e.g. {@code "@vpcService.findById(#req.id)"}
      */
-    String diffSelector() default "";
+    String before() default "";
+
+    /**
+     * SpEL expression evaluated after target method execution (when succeeded) to obtain the current snapshot.
+     * <p>
+     * Supports {@code #result} for the target method return value.
+     * e.g. {@code "#result"}, {@code "#vpc"}, or {@code "@vpcService.findById(#req.id)"}
+     */
+    String after() default "";
+
+    /**
+     * Method-level field names or dot paths to ignore during diffing (merged with global ignoreFields).
+     */
+    String[] ignoreFields() default {};
 
 }
