@@ -13,18 +13,19 @@ import io.github.dk900912.oplog.model.Operator;
 import io.github.dk900912.oplog.model.SpelEvaluationTarget;
 import io.github.dk900912.oplog.parser.OperationLogSpelParser;
 import io.github.dk900912.oplog.parser.OperationLogMetadataParser;
+import io.github.dk900912.oplog.parser.EndpointResolver;
 import io.github.dk900912.oplog.parser.RequestMappingParser;
 import io.github.dk900912.oplog.service.LogRecordCustomizer;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.OperatorService;
-import io.github.dk900912.oplog.support.diff.DefaultDiffEngine;
-import io.github.dk900912.oplog.support.diff.DefaultTextDiffFormatter;
-import io.github.dk900912.oplog.support.diff.DiffEngine;
-import io.github.dk900912.oplog.support.diff.DiffFormatter;
-import io.github.dk900912.oplog.support.diff.DiffOptions;
-import io.github.dk900912.oplog.support.diff.DiffSpec;
-import io.github.dk900912.oplog.support.diff.FieldDiff;
+import io.github.dk900912.oplog.diff.DefaultDiffEngine;
+import io.github.dk900912.oplog.diff.DefaultTextDiffFormatter;
+import io.github.dk900912.oplog.diff.DiffEngine;
+import io.github.dk900912.oplog.diff.DiffFormatter;
+import io.github.dk900912.oplog.diff.DiffOptions;
+import io.github.dk900912.oplog.diff.DiffSpec;
+import io.github.dk900912.oplog.diff.FieldDiff;
 import org.aopalliance.intercept.MethodInvocation;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
@@ -78,7 +79,7 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     private OperationLogSpelParser spExprParser;
 
-    private RequestMappingParser requestMappingParser;
+    private EndpointResolver endpointResolver;
 
     private OperationLogMetadataParser annotationParser;
 
@@ -100,7 +101,7 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     public OperationLogTemplate(String tenant) {
         this.spExprParser = new OperationLogSpelParser();
-        this.requestMappingParser = new RequestMappingParser();
+        this.endpointResolver = new RequestMappingParser();
         this.annotationParser = new OperationLogMetadataParser();
         this.tenant = tenant;
         this.defaultCallbackHandlers = List.of(
@@ -235,12 +236,22 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
     }
 
     /**
+     * Set the {@link EndpointResolver} used to extract endpoint metadata from intercepted methods.
+     *
+     * @param endpointResolver the endpoint resolver to use (must not be {@code null})
+     */
+    public void setEndpointResolver(EndpointResolver endpointResolver) {
+        this.endpointResolver = Objects.requireNonNull(endpointResolver, "endpointResolver must not be null");
+    }
+
+    /**
      * Set the {@link RequestMappingParser} used to extract HTTP mapping metadata from intercepted methods.
+     * Delegates to {@link #setEndpointResolver(EndpointResolver)}.
      *
      * @param requestMappingParser the request mapping parser to use (must not be {@code null})
      */
     public void setRequestMappingParser(RequestMappingParser requestMappingParser) {
-        this.requestMappingParser = Objects.requireNonNull(requestMappingParser, "requestMappingParser must not be null");
+        setEndpointResolver(Objects.requireNonNull(requestMappingParser, "requestMappingParser must not be null"));
     }
 
     /**
@@ -420,12 +431,16 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
                 : null;
         String requestMapping = Optional.ofNullable(invocation)
                 .map(MethodInvocation::getMethod)
-                .map(method -> requestMappingParser.parse(method, targetClass))
+                .map(method -> endpointResolver.resolve(method, targetClass))
                 .orElse(null);
+        String operationCategoryCode = StringUtils.isNotBlank(info.getBizCategoryCode())
+                ? info.getBizCategoryCode().trim()
+                : (info.getBizCategory() == null ? null : info.getBizCategory().name());
 
         return LogRecord.builder()
                 .withBizNo(bizNo)
                 .withOperationCategory(info.getBizCategory())
+                .withOperationCategoryCode(operationCategoryCode)
                 .withOperationTarget(bizTarget)
                 .withPreviousContent(previousContent)
                 .withCurrentContent(currentContent)
@@ -606,7 +621,7 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
                     ? null
                     : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizNoExpr));
             DiffSpec diffSpec = DiffSpec.declarative(metadata.before(), metadata.after(), metadata.ignoreFields());
-            return new OperationLogInfo(bizCategory, bizTarget, bizTargetExpr, bizNo, bizNoExpr, diffSpec);
+            return new OperationLogInfo(bizCategory, metadata.bizCategoryCode(), bizTarget, bizTargetExpr, bizNo, bizNoExpr, diffSpec);
         }
 
         @Override
@@ -651,7 +666,9 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
             String bizNo = simpleCallback.getBizNo() == null ? null : String.valueOf(simpleCallback.getBizNo());
             return new OperationLogInfo(
                     simpleCallback.getBizCategory(),
+                    simpleCallback.getBizCategoryCode(),
                     simpleCallback.getBizTarget(),
+                    null,
                     bizNo,
                     null,
                     diffSpec

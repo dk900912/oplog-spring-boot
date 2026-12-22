@@ -3,33 +3,34 @@ package io.github.dk900912.oplog.support;
 import io.github.dk900912.oplog.advisor.OperationLogPointcutAdvisor;
 import io.github.dk900912.oplog.advisor.advice.OperationLogInterceptor;
 import io.github.dk900912.oplog.advisor.pointcut.OperationLogPointcut;
-import io.github.dk900912.oplog.annotation.DiffField;
-import io.github.dk900912.oplog.annotation.DiffIgnore;
-import io.github.dk900912.oplog.annotation.DiffKey;
 import io.github.dk900912.oplog.annotation.OperationLog;
 import io.github.dk900912.oplog.constant.Constants;
 import io.github.dk900912.oplog.context.OperationLogContext;
 import io.github.dk900912.oplog.context.OperationLogContextStrategy;
 import io.github.dk900912.oplog.context.OperationLogDiffContext;
 import io.github.dk900912.oplog.context.OperationLogSynchronizationManager;
+import io.github.dk900912.oplog.diff.ChangeType;
+import io.github.dk900912.oplog.diff.DefaultDiffEngine;
+import io.github.dk900912.oplog.diff.DiffField;
+import io.github.dk900912.oplog.diff.DiffIgnore;
+import io.github.dk900912.oplog.diff.DiffKey;
+import io.github.dk900912.oplog.diff.DiffOptions;
+import io.github.dk900912.oplog.diff.DiffSpec;
+import io.github.dk900912.oplog.diff.FieldDiff;
+import io.github.dk900912.oplog.diff.MaskType;
 import io.github.dk900912.oplog.model.BizCategory;
 import io.github.dk900912.oplog.model.LogRecord;
 import io.github.dk900912.oplog.model.MethodInvocationResult;
 import io.github.dk900912.oplog.model.OperationLogInfo;
 import io.github.dk900912.oplog.model.Operator;
 import io.github.dk900912.oplog.model.SpelEvaluationTarget;
+import io.github.dk900912.oplog.parser.EndpointResolver;
 import io.github.dk900912.oplog.parser.OperationLogSpelParser;
 import io.github.dk900912.oplog.parser.OperationLogMetadataParser;
 import io.github.dk900912.oplog.parser.RequestMappingParser;
 import io.github.dk900912.oplog.service.impl.DefaultLogRecordPersistenceService;
 import io.github.dk900912.oplog.service.impl.DefaultOperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.impl.DefaultOperatorService;
-import io.github.dk900912.oplog.support.diff.ChangeType;
-import io.github.dk900912.oplog.support.diff.DefaultDiffEngine;
-import io.github.dk900912.oplog.support.diff.DiffOptions;
-import io.github.dk900912.oplog.support.diff.DiffSpec;
-import io.github.dk900912.oplog.support.diff.FieldDiff;
-import io.github.dk900912.oplog.support.diff.MaskType;
 import org.aopalliance.intercept.MethodInvocation;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.annotation.AliasFor;
@@ -60,12 +61,13 @@ class CoreContractsAndModelsTest {
 
     @Test
     void shouldVerifyAllModelsAndDefaults() {
-        // BizCategory descriptions must be non-blank and unique
+        // BizCategory descriptions must be non-blank and unique, and CUSTOM must exist
         Set<String> descriptions = new HashSet<>();
         for (BizCategory category : BizCategory.values()) {
             assertThat(category.getDescription()).isNotBlank();
             assertThat(descriptions.add(category.getDescription())).isTrue();
         }
+        assertThat(BizCategory.valueOf("CUSTOM")).isSameAs(BizCategory.CUSTOM);
 
         // Operator constructors, setters, builder, toString
         Operator op1 = new Operator();
@@ -95,6 +97,18 @@ class CoreContractsAndModelsTest {
         blank.setExtensions(null);
         assertThat(blank.getExtensions()).isEmpty();
 
+        assertThat(blank.getOperationLogId()).isNull();
+        assertThat(blank.getOperationCategoryCode()).isNull();
+        assertThat(blank.effectiveCategoryCode()).isNull();
+        blank.setOperationCategory(BizCategory.CREATE);
+        assertThat(blank.effectiveCategoryCode()).isEqualTo("CREATE");
+        blank.setOperationCategoryCode("   ");
+        assertThat(blank.effectiveCategoryCode()).isEqualTo("CREATE");
+        blank.setOperationCategoryCode("APPROVE");
+        assertThat(blank.effectiveCategoryCode()).isEqualTo("APPROVE");
+        blank.setOperationCategory(null);
+        blank.setOperationCategoryCode(null);
+
         Map<String, Object> sourceExt = new java.util.LinkedHashMap<>();
         sourceExt.put("source", "api");
         LocalDateTime now = LocalDateTime.now();
@@ -106,6 +120,7 @@ class CoreContractsAndModelsTest {
                 .withOperatorIp("127.0.0.1")
                 .withOperationTarget("ORDER")
                 .withOperationCategory(BizCategory.UPDATE)
+                .withOperationCategoryCode("DEPLOY")
                 .withBizNo("42")
                 .withOperationResult(true)
                 .withRequestMapping("PUT /orders/42")
@@ -126,9 +141,11 @@ class CoreContractsAndModelsTest {
         assertThat(built.getTargetExecutionTime()).isEqualTo(12L);
         assertThat(built.getRequestMapping()).isEqualTo("PUT /orders/42");
         assertThat(built.getErrorMessage()).isEqualTo("boom");
+        assertThat(built.getOperationCategoryCode()).isEqualTo("DEPLOY");
+        assertThat(built.effectiveCategoryCode()).isEqualTo("DEPLOY");
         assertThat(built.getExtensions()).containsEntry("source", "api").containsEntry("traceId", "tr-42")
                 .doesNotContainKey("mutated").hasSize(2);
-        assertThat(built.toString()).contains("log-1", "127.0.0.1", "changed", "boom", "traceId=tr-42")
+        assertThat(built.toString()).contains("log-1", "127.0.0.1", "DEPLOY", "changed", "boom", "traceId=tr-42")
                 .doesNotContain("SECRET_PREV", "SECRET_CURR");
 
         // MethodInvocationResult all constructors & setters
@@ -145,16 +162,25 @@ class CoreContractsAndModelsTest {
         assertThat(r2.getResult()).isEqualTo("r2");
         assertThat(r2.getThrowable()).hasMessage("e");
 
-        // OperationLogInfo null DiffSpec coercion & toString
+        // OperationLogInfo null DiffSpec coercion, 7-arg constructor & toString
         OperationLogInfo info = new OperationLogInfo(BizCategory.FIND, "VPC", "1", "#id", null);
         assertThat(info.getDiffSpec()).isSameAs(DiffSpec.empty());
         info.setBizCategory(BizCategory.DELETE);
+        info.setBizCategoryCode("PURGE");
         info.setBizTarget("NET");
         info.setBizNo("2");
         info.setBizNoExpr("#nid");
         info.setDiffSpec(null);
+        assertThat(info.getBizCategoryCode()).isEqualTo("PURGE");
         assertThat(info.getDiffSpec()).isSameAs(DiffSpec.empty());
-        assertThat(info.toString()).contains("DELETE", "NET", "2", "DiffSpec{");
+        assertThat(info.toString()).contains("DELETE", "PURGE", "NET", "2", "DiffSpec{");
+
+        OperationLogInfo info7 = new OperationLogInfo(
+                BizCategory.CUSTOM, "APPROVE", "ORDER", "'ORDER'", "42", "#id", DiffSpec.empty());
+        assertThat(info7.getBizCategory()).isEqualTo(BizCategory.CUSTOM);
+        assertThat(info7.getBizCategoryCode()).isEqualTo("APPROVE");
+        assertThat(info7.getBizTargetExpr()).isEqualTo("'ORDER'");
+        assertThat(info7.getBizNoExpr()).isEqualTo("#id");
 
         // SpelEvaluationTarget getters/setters
         SpelEvaluationTarget pbi = new SpelEvaluationTarget(null, null, "x");
@@ -344,8 +370,11 @@ class CoreContractsAndModelsTest {
                 .isEqualTo("SampleMetaTarget");
 
         RequestMappingParser rmParser = new RequestMappingParser();
-        assertThat(rmParser.parse(MultiMethodController.class.getDeclaredMethod("doubleSlash"), null))
-                .isEqualTo("GET,POST /a/b");
+        assertThat(rmParser).isInstanceOf(EndpointResolver.class);
+        EndpointResolver resolver = rmParser;
+        Method doubleSlashMethod = MultiMethodController.class.getDeclaredMethod("doubleSlash");
+        assertThat(rmParser.parse(doubleSlashMethod, null)).isEqualTo("GET,POST /a/b");
+        assertThat(resolver.resolve(doubleSlashMethod, null)).isEqualTo("GET,POST /a/b");
         assertThat(rmParser.parse(MultiMethodController.class.getDeclaredMethod("head")))
                 .isEqualTo("HEAD /a/h");
         assertThat(rmParser.parse(MultiMethodController.class.getDeclaredMethod("options")))

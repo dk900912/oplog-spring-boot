@@ -53,11 +53,15 @@ class ParserEdgeCasesTest {
         // Interface method with concrete targetClass (JDK dynamic proxy scenario)
         Method ifaceMethod = ApiInterface.class.getDeclaredMethod("fetch");
         assertThat(parser.parse(ifaceMethod, ApiImpl.class)).isEqualTo("GET /iface/fetch");
+        assertThat(parser).isInstanceOf(EndpointResolver.class);
+        EndpointResolver resolver = parser;
+        assertThat(resolver.resolve(ifaceMethod, ApiImpl.class)).isEqualTo("GET /iface/fetch");
 
         // Non-controller service method (negative cache hit on second call)
         Method serviceMethod = PlainService.class.getDeclaredMethod("run");
         assertThat(parser.parse(serviceMethod)).isNull();
         assertThat(parser.parse(serviceMethod)).isNull();
+        assertThat(resolver.resolve(serviceMethod, PlainService.class)).isNull();
     }
 
     @Test
@@ -80,6 +84,12 @@ class ParserEdgeCasesTest {
         Method plain = PlainService.class.getDeclaredMethod("run");
         assertThat(parser.parse(plain)).isNull();
         assertThat(parser.parse(plain)).isNull();
+
+        Method customCode = PlainService.class.getDeclaredMethod("customCode");
+        OperationLogMetadata customMeta = parser.parse(customCode);
+        assertThat(customMeta).isNotNull();
+        assertThat(customMeta.bizCategory()).isEqualTo(BizCategory.CUSTOM);
+        assertThat(customMeta.bizCategoryCode()).isEqualTo("APPROVE");
     }
 
     @RequestMapping("api/v1/vpcs/")
@@ -146,5 +156,12 @@ class ParserEdgeCasesTest {
                 ignoreFields = {"f1", "f2"}
         )
         public void annotated() {}
+
+        @OperationLog(
+                bizCategoryCode = "APPROVE",
+                bizTarget = "ORDER",
+                bizNo = "#id"
+        )
+        public void customCode() {}
     }
 }

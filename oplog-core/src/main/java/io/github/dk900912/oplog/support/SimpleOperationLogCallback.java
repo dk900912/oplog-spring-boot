@@ -2,7 +2,7 @@ package io.github.dk900912.oplog.support;
 
 import io.github.dk900912.oplog.context.OperationLogContext;
 import io.github.dk900912.oplog.model.BizCategory;
-import io.github.dk900912.oplog.support.diff.DiffSpec;
+import io.github.dk900912.oplog.diff.DiffSpec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.jspecify.annotations.Nullable;
@@ -23,6 +23,9 @@ public abstract class SimpleOperationLogCallback<T, E extends Throwable> impleme
     private static final Logger logger = LoggerFactory.getLogger(SimpleOperationLogCallback.class);
 
     protected final BizCategory bizCategory;
+
+    @Nullable
+    protected final String bizCategoryCode;
 
     protected final String bizTarget;
 
@@ -57,7 +60,29 @@ public abstract class SimpleOperationLogCallback<T, E extends Throwable> impleme
                                          String bizTarget,
                                          Object bizNo,
                                          @Nullable DiffSpec diffSpec) {
+        this(bizCategory, bizTarget, bizNo, diffSpec, null);
+    }
+
+    @SuppressWarnings("unchecked")
+    protected SimpleOperationLogCallback(BizCategory bizCategory,
+                                         @Nullable String bizCategoryCode,
+                                         String bizTarget,
+                                         Object bizNo,
+                                         @Nullable Supplier<Object> beforeSupplier,
+                                         @Nullable Function<T, Object> afterFunction,
+                                         @Nullable Set<String> ignoreFields) {
+        this(bizCategory, bizTarget, bizNo,
+                DiffSpec.programmatic(beforeSupplier, (Function<Object, Object>) afterFunction, ignoreFields),
+                bizCategoryCode);
+    }
+
+    private SimpleOperationLogCallback(BizCategory bizCategory,
+                                       String bizTarget,
+                                       Object bizNo,
+                                       @Nullable DiffSpec diffSpec,
+                                       @Nullable String bizCategoryCode) {
         this.bizCategory = Objects.requireNonNull(bizCategory, "bizCategory must not be null");
+        this.bizCategoryCode = bizCategoryCode;
         this.bizTarget = bizTarget;
         this.bizNo = bizNo;
         this.diffSpec = diffSpec == null ? DiffSpec.empty() : diffSpec;
@@ -65,6 +90,11 @@ public abstract class SimpleOperationLogCallback<T, E extends Throwable> impleme
 
     public final BizCategory getBizCategory() {
         return bizCategory;
+    }
+
+    @Nullable
+    public final String getBizCategoryCode() {
+        return bizCategoryCode;
     }
 
     public final String getBizTarget() {
@@ -100,6 +130,8 @@ public abstract class SimpleOperationLogCallback<T, E extends Throwable> impleme
 
     public static final class Builder<T, E extends Throwable> {
         private BizCategory bizCategory;
+        @Nullable
+        private String bizCategoryCode;
         private String bizTarget;
         private Object bizNo;
         private Supplier<Object> beforeSupplier;
@@ -111,6 +143,11 @@ public abstract class SimpleOperationLogCallback<T, E extends Throwable> impleme
 
         public Builder<T, E> bizCategory(BizCategory bizCategory) {
             this.bizCategory = bizCategory;
+            return this;
+        }
+
+        public Builder<T, E> bizCategoryCode(@Nullable String bizCategoryCode) {
+            this.bizCategoryCode = bizCategoryCode;
             return this;
         }
 
@@ -161,9 +198,13 @@ public abstract class SimpleOperationLogCallback<T, E extends Throwable> impleme
 
         public SimpleOperationLogCallback<T, E> build() {
             Objects.requireNonNull(action, "action must not be null");
+            BizCategory effectiveCategory = this.bizCategory;
+            if (effectiveCategory == null && this.bizCategoryCode != null && !this.bizCategoryCode.isBlank()) {
+                effectiveCategory = BizCategory.CUSTOM;
+            }
             final ThrowingSupplier<T, E> targetAction = action;
             return new SimpleOperationLogCallback<>(
-                    bizCategory, bizTarget, bizNo, beforeSupplier, afterFunction, ignoreFields) {
+                    effectiveCategory, bizCategoryCode, bizTarget, bizNo, beforeSupplier, afterFunction, ignoreFields) {
                 @Override
                 protected T doBizAction() throws E {
                     return targetAction.get();

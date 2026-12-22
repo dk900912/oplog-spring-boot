@@ -9,12 +9,13 @@ import io.github.dk900912.oplog.model.BizCategory;
 import io.github.dk900912.oplog.model.LogRecord;
 import io.github.dk900912.oplog.model.OperationLogInfo;
 import io.github.dk900912.oplog.model.Operator;
-import io.github.dk900912.oplog.support.diff.DefaultDiffEngine;
-import io.github.dk900912.oplog.support.diff.DefaultTextDiffFormatter;
-import io.github.dk900912.oplog.support.diff.DiffMode;
-import io.github.dk900912.oplog.support.diff.DiffOptions;
-import io.github.dk900912.oplog.support.diff.DiffSpec;
-import io.github.dk900912.oplog.support.diff.FieldDiff;
+import io.github.dk900912.oplog.diff.ChangeType;
+import io.github.dk900912.oplog.diff.DefaultDiffEngine;
+import io.github.dk900912.oplog.diff.DefaultTextDiffFormatter;
+import io.github.dk900912.oplog.diff.DiffMode;
+import io.github.dk900912.oplog.diff.DiffOptions;
+import io.github.dk900912.oplog.diff.DiffSpec;
+import io.github.dk900912.oplog.diff.FieldDiff;
 import org.aopalliance.intercept.MethodInvocation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -107,10 +108,10 @@ class OperationLogTemplateEdgeCasesTest {
 
         DefaultTextDiffFormatter formatter = new DefaultTextDiffFormatter();
         assertThat(formatter.format(List.of(
-                new FieldDiff("f", "f", null, io.github.dk900912.oplog.support.diff.ChangeType.CHANGED, null, null, null, null)
+                new FieldDiff("f", "f", null, ChangeType.CHANGED, null, null, null, null)
         ))).isEqualTo("f由「空」修改为「空」");
         assertThat(formatter.format(List.of(
-                new FieldDiff("f", "f", "标签", io.github.dk900912.oplog.support.diff.ChangeType.CHANGED, "rawB", "rawA", "展示旧", "展示新")
+                new FieldDiff("f", "f", "标签", ChangeType.CHANGED, "rawB", "rawA", "展示旧", "展示新")
         ))).isEqualTo("标签由「展示旧」修改为「展示新」");
     }
 

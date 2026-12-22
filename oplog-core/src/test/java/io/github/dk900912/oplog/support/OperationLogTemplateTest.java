@@ -10,8 +10,10 @@ import io.github.dk900912.oplog.model.LogRecord;
 import io.github.dk900912.oplog.model.OperationLogInfo;
 import io.github.dk900912.oplog.model.Operator;
 import io.github.dk900912.oplog.service.LogRecordCustomizer;
-import io.github.dk900912.oplog.support.diff.ChangeType;
-import io.github.dk900912.oplog.support.diff.DiffSpec;
+import io.github.dk900912.oplog.diff.ChangeType;
+import io.github.dk900912.oplog.diff.DiffSpec;
+import io.github.dk900912.oplog.parser.EndpointResolver;
+import io.github.dk900912.oplog.parser.RequestMappingParser;
 import org.aopalliance.intercept.MethodInvocation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -434,6 +436,90 @@ class OperationLogTemplateTest {
         assertThat(records).hasSize(1);
     }
 
+    @Test
+    void shouldUseCustomEndpointResolverAndPropagateBizCategoryCode() throws Throwable {
+        List<LogRecord> records = new ArrayList<>();
+        OperationLogTemplate template = newTemplate(records);
+        assertThatThrownBy(() -> template.setEndpointResolver(null))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> template.setRequestMappingParser(null))
+                .isInstanceOf(NullPointerException.class);
+
+        EndpointResolver customResolver = (method, targetClass) ->
+                "RPC " + (targetClass == null ? method.getDeclaringClass().getSimpleName() : targetClass.getSimpleName())
+                        + "#" + method.getName();
+        template.setEndpointResolver(customResolver);
+
+        // 1. Declarative @OperationLog(bizCategoryCode = "APPROVE") with default BizCategory.CUSTOM
+        Method approveMethod = DemoService.class.getDeclaredMethod("approve", String.class);
+        MethodInvocation approveInv = invocation(new DemoService(), approveMethod, new Object[]{"ord-7"}, () -> "approved");
+        template.execute(new MethodInvocationOperationLogCallback<Object, Throwable>(approveInv) {
+            @Override
+            public Object doWithOperationLog(OperationLogContext context) throws Throwable {
+                return approveInv.proceed();
+            }
+        });
+
+        // 2. Programmatic SimpleOperationLogCallback with bizCategoryCode only -> defaults to BizCategory.CUSTOM
+        template.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                .bizCategoryCode("DEPLOY")
+                .bizTarget("SERVICE")
+                .bizNo("svc-1")
+                .action(() -> "deployed")
+                .build());
+
+        // 3. Programmatic with both explicit bizCategory and padded bizCategoryCode -> preserves category, trims code
+        template.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                .bizCategory(BizCategory.UPDATE)
+                .bizCategoryCode("  ROLLBACK  ")
+                .bizTarget("SERVICE")
+                .bizNo("svc-2")
+                .action(() -> "rolled-back")
+                .build());
+
+        // 4. Programmatic without bizCategoryCode -> falls back to bizCategory.name()
+        template.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                .bizCategory(BizCategory.DELETE)
+                .bizTarget("SERVICE")
+                .bizNo("svc-3")
+                .action(() -> "deleted")
+                .build());
+
+        // 5. setRequestMappingParser delegates to setEndpointResolver
+        template.setRequestMappingParser(new RequestMappingParser());
+        template.execute(new MethodInvocationOperationLogCallback<Object, Throwable>(approveInv) {
+            @Override
+            public Object doWithOperationLog(OperationLogContext context) throws Throwable {
+                return approveInv.proceed();
+            }
+        });
+
+        assertThat(records).hasSize(5);
+
+        LogRecord approveRecord = records.get(0);
+        assertThat(approveRecord.getRequestMapping()).isEqualTo("RPC DemoService#approve");
+        assertThat(approveRecord.getOperationCategory()).isEqualTo(BizCategory.CUSTOM);
+        assertThat(approveRecord.getOperationCategoryCode()).isEqualTo("APPROVE");
+        assertThat(approveRecord.effectiveCategoryCode()).isEqualTo("APPROVE");
+
+        LogRecord deployRecord = records.get(1);
+        assertThat(deployRecord.getOperationCategory()).isEqualTo(BizCategory.CUSTOM);
+        assertThat(deployRecord.getOperationCategoryCode()).isEqualTo("DEPLOY");
+        assertThat(deployRecord.effectiveCategoryCode()).isEqualTo("DEPLOY");
+
+        LogRecord rollbackRecord = records.get(2);
+        assertThat(rollbackRecord.getOperationCategory()).isEqualTo(BizCategory.UPDATE);
+        assertThat(rollbackRecord.getOperationCategoryCode()).isEqualTo("ROLLBACK");
+        assertThat(rollbackRecord.effectiveCategoryCode()).isEqualTo("ROLLBACK");
+
+        LogRecord deleteRecord = records.get(3);
+        assertThat(deleteRecord.getOperationCategory()).isEqualTo(BizCategory.DELETE);
+        assertThat(deleteRecord.getOperationCategoryCode()).isEqualTo("DELETE");
+        assertThat(deleteRecord.effectiveCategoryCode()).isEqualTo("DELETE");
+
+        assertThat(records.get(4).getRequestMapping()).isNull();
+    }
+
     private OperationLogTemplate newTemplate(List<LogRecord> sink) {
         OperationLogTemplate template = new OperationLogTemplate("order-service");
         template.setOperatorService(() -> new Operator("u1", "Alice"));
@@ -515,6 +601,15 @@ class OperationLogTemplateTest {
         )
         public VpcDto create(String name) {
             return new VpcDto(999L, name);
+        }
+
+        @OperationLog(
+                bizCategoryCode = "APPROVE",
+                bizTarget = "ORDER",
+                bizNo = "#orderId"
+        )
+        public String approve(String orderId) {
+            return "approved";
         }
     }
 }
