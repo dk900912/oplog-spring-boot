@@ -1,13 +1,20 @@
 package io.github.dk900912.oplog.autoconfigure;
 
 import io.github.dk900912.oplog.advisor.OperationLogPointcutAdvisor;
+import io.github.dk900912.oplog.advisor.advice.OperationLogInterceptor;
+import io.github.dk900912.oplog.advisor.pointcut.OperationLogPointcut;
 import io.github.dk900912.oplog.annotation.OperationLog;
+import io.github.dk900912.oplog.context.OperationLogContext;
 import io.github.dk900912.oplog.model.BizCategory;
 import io.github.dk900912.oplog.model.LogRecord;
+import io.github.dk900912.oplog.model.OperationLogInfo;
 import io.github.dk900912.oplog.model.Operator;
+import io.github.dk900912.oplog.service.LogRecordCustomizer;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.OperatorService;
+import io.github.dk900912.oplog.support.OperationLogCallback;
+import io.github.dk900912.oplog.support.OperationLogCallbackHandler;
 import io.github.dk900912.oplog.support.OperationLogTemplate;
 import io.github.dk900912.oplog.support.diff.ChangeType;
 import io.github.dk900912.oplog.support.diff.DiffEngine;
@@ -20,6 +27,7 @@ import org.springframework.boot.test.context.FilteredClassLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.annotation.Order;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -201,6 +209,72 @@ class OperationLogAutoConfigurationTest {
                 });
     }
 
+    @Test
+    void shouldOverrideDefaultOperationLogTemplateWhenUserBeanProvided() {
+        contextRunner
+                .withUserConfiguration(SampleAppConfig.class, CustomTemplateConfig.class)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(OperationLogTemplate.class);
+                    OperationLogTemplate template = context.getBean(OperationLogTemplate.class);
+                    assertThat(template).isSameAs(context.getBean("customOperationLogTemplate"));
+
+                    context.getBean(OrderService.class).updateOrder(10L, "paid");
+                    List<LogRecord> records = context.getBean(InMemoryPersistence.class).records;
+                    assertThat(records).hasSize(1);
+                    assertThat(records.get(0).getTenant()).isEqualTo("custom-tenant");
+                });
+    }
+
+    @Test
+    void shouldOverrideDefaultOperationLogPointcutAdvisorWhenUserBeanProvided() {
+        contextRunner
+                .withUserConfiguration(SampleAppConfig.class, CustomAdvisorConfig.class)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(OperationLogPointcutAdvisor.class);
+                    OperationLogPointcutAdvisor advisor = context.getBean(OperationLogPointcutAdvisor.class);
+                    assertThat(advisor).isSameAs(context.getBean("customOperationLogPointcutAdvisor"));
+                    assertThat(advisor.getOrder()).isEqualTo(123);
+                });
+    }
+
+    @Test
+    void shouldAutoDiscoverAndExecuteLogRecordCustomizersInOrder() {
+        contextRunner
+                .withUserConfiguration(SampleAppConfig.class, CustomizerConfig.class)
+                .run(context -> {
+                    CustomizerConfig.executionOrder.clear();
+                    context.getBean(OrderService.class).updateOrder(11L, "paid");
+
+                    List<LogRecord> records = context.getBean(InMemoryPersistence.class).records;
+                    assertThat(records).hasSize(1);
+                    assertThat(CustomizerConfig.executionOrder).containsExactly("first", "second");
+                    assertThat(records.get(0).getExtensions())
+                            .containsEntry("firstApplied", true)
+                            .containsEntry("order", "second");
+                });
+    }
+
+    @Test
+    void shouldAutoRegisterCustomOperationLogCallbackHandler() {
+        contextRunner
+                .withUserConfiguration(SampleAppConfig.class, CustomCallbackHandlerConfig.class)
+                .run(context -> {
+                    OperationLogTemplate template = context.getBean(OperationLogTemplate.class);
+                    InMemoryPersistence persistence = context.getBean(InMemoryPersistence.class);
+
+                    CustomCallback callback = new CustomCallback("CB-42");
+                    String result = template.execute(callback);
+
+                    assertThat(result).isEqualTo("handled-CB-42");
+                    assertThat(persistence.records).hasSize(1);
+                    LogRecord record = persistence.records.get(0);
+                    assertThat(record.getOperationCategory()).isEqualTo(BizCategory.UPDATE);
+                    assertThat(record.getOperationTarget()).isEqualTo("CUSTOM_CB");
+                    assertThat(record.getBizNo()).isEqualTo("CB-42");
+                    assertThat(record.isOperationResult()).isTrue();
+                });
+    }
+
     @Configuration(proxyBeanMethods = false)
     @EnableOperationLog(tenant = "demo", order = 77)
     static class AnnotationConfig {}
@@ -320,6 +394,92 @@ class OperationLogAutoConfigurationTest {
         @Bean
         PaymentGateway paymentGateway() {
             return new PaymentGatewayImpl();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomTemplateConfig {
+        @Bean
+        OperationLogTemplate customOperationLogTemplate(OperatorService operatorService,
+                                                        LogRecordPersistenceService logRecordPersistenceService,
+                                                        OperationResultAnalyzerService operationResultAnalyzerService) {
+            OperationLogTemplate template = new OperationLogTemplate("custom-tenant");
+            template.setOperatorService(operatorService);
+            template.setLogRecordPersistenceService(logRecordPersistenceService);
+            template.setOperationResultAnalyzerService(operationResultAnalyzerService);
+            return template;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomAdvisorConfig {
+        @Bean
+        OperationLogPointcutAdvisor customOperationLogPointcutAdvisor(OperationLogTemplate operationLogTemplate) {
+            OperationLogPointcutAdvisor advisor = new OperationLogPointcutAdvisor();
+            advisor.setPointcut(new OperationLogPointcut());
+            advisor.setAdvice(new OperationLogInterceptor(operationLogTemplate));
+            advisor.setOrder(123);
+            return advisor;
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomizerConfig {
+        static final List<String> executionOrder = new ArrayList<>();
+
+        @Bean
+        @Order(20)
+        LogRecordCustomizer secondCustomizer() {
+            return (logRecord, context) -> {
+                executionOrder.add("second");
+                logRecord.putExtension("order", "second");
+            };
+        }
+
+        @Bean
+        @Order(10)
+        LogRecordCustomizer firstCustomizer() {
+            return (logRecord, context) -> {
+                executionOrder.add("first");
+                logRecord.putExtension("firstApplied", true);
+                logRecord.putExtension("order", "first");
+            };
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomCallbackHandlerConfig {
+        @Bean
+        OperationLogCallbackHandler customCallbackHandler() {
+            return new OperationLogCallbackHandler() {
+                @Override
+                public boolean supports(OperationLogCallback<?, ?> callback) {
+                    return callback instanceof CustomCallback;
+                }
+
+                @Override
+                public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback, OperationLogContext context) {
+                    CustomCallback custom = (CustomCallback) callback;
+                    return new OperationLogInfo(BizCategory.UPDATE, "CUSTOM_CB", custom.getBizNo(), null, null);
+                }
+            };
+        }
+    }
+
+    static class CustomCallback implements OperationLogCallback<String, RuntimeException> {
+        private final String bizNo;
+
+        CustomCallback(String bizNo) {
+            this.bizNo = bizNo;
+        }
+
+        String getBizNo() {
+            return bizNo;
+        }
+
+        @Override
+        public String doWithOperationLog(OperationLogContext context) {
+            return "handled-" + bizNo;
         }
     }
 

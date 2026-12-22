@@ -3,12 +3,15 @@ package io.github.dk900912.oplog.autoconfigure;
 import io.github.dk900912.oplog.advisor.OperationLogPointcutAdvisor;
 import io.github.dk900912.oplog.advisor.advice.OperationLogInterceptor;
 import io.github.dk900912.oplog.advisor.pointcut.OperationLogPointcut;
+import io.github.dk900912.oplog.context.OperationLogContextStrategy;
+import io.github.dk900912.oplog.service.LogRecordCustomizer;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.OperatorService;
 import io.github.dk900912.oplog.service.impl.DefaultLogRecordPersistenceService;
 import io.github.dk900912.oplog.service.impl.DefaultOperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.impl.DefaultOperatorService;
+import io.github.dk900912.oplog.support.OperationLogCallbackHandler;
 import io.github.dk900912.oplog.support.OperationLogTemplate;
 import io.github.dk900912.oplog.support.diff.DefaultDiffEngine;
 import io.github.dk900912.oplog.support.diff.DefaultTextDiffFormatter;
@@ -18,6 +21,7 @@ import io.github.dk900912.oplog.support.diff.DiffOptions;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.ImportAware;
@@ -26,6 +30,8 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.AnnotationAttributes;
 import org.springframework.core.type.AnnotationMetadata;
 import org.springframework.util.StringUtils;
+
+import java.util.List;
 
 import static io.github.dk900912.oplog.constant.Constants.ORDER;
 import static io.github.dk900912.oplog.constant.Constants.TENANT;
@@ -62,11 +68,15 @@ public class OperationLogConfiguration implements ImportAware {
     }
 
     @Bean
+    @ConditionalOnMissingBean(OperationLogTemplate.class)
     public OperationLogTemplate operationLogTemplate(ObjectProvider<OperatorService> operatorService,
                                                      ObjectProvider<LogRecordPersistenceService> logRecordPersistenceService,
                                                      ObjectProvider<OperationResultAnalyzerService> operationResultAnalyzerService,
                                                      ObjectProvider<DiffEngine> diffEngine,
-                                                     ObjectProvider<DiffFormatter> diffFormatter) {
+                                                     ObjectProvider<DiffFormatter> diffFormatter,
+                                                     ObjectProvider<LogRecordCustomizer> logRecordCustomizers,
+                                                     ObjectProvider<OperationLogCallbackHandler> callbackHandlers,
+                                                     ObjectProvider<OperationLogContextStrategy> contextStrategy) {
         OpLogProperties properties = this.opLogProperties.getIfAvailable();
         OperationLogTemplate template = new OperationLogTemplate(selectTenant(properties));
         template.setOperatorService(operatorService.getIfAvailable(DefaultOperatorService::new));
@@ -74,6 +84,15 @@ public class OperationLogConfiguration implements ImportAware {
         template.setOperationResultAnalyzerService(operationResultAnalyzerService.getIfAvailable(DefaultOperationResultAnalyzerService::new));
         template.setDiffEngine(diffEngine.getIfAvailable(DefaultDiffEngine::new));
         template.setDiffFormatter(diffFormatter.getIfAvailable(DefaultTextDiffFormatter::new));
+        template.setLogRecordCustomizers(logRecordCustomizers.orderedStream().toList());
+        List<OperationLogCallbackHandler> orderedHandlers = callbackHandlers.orderedStream().toList();
+        if (!orderedHandlers.isEmpty()) {
+            template.setCallbackHandlers(orderedHandlers);
+        }
+        OperationLogContextStrategy strategy = contextStrategy.getIfAvailable();
+        if (strategy != null) {
+            template.setContextStrategy(strategy);
+        }
         if (properties != null && properties.getDiff() != null) {
             template.setDiffOptions(properties.getDiff().toDiffOptions());
             template.setDiffOnFailure(properties.getDiff().isDiffOnFailure());
@@ -85,6 +104,7 @@ public class OperationLogConfiguration implements ImportAware {
 
     @Bean
     @Role(BeanDefinition.ROLE_INFRASTRUCTURE)
+    @ConditionalOnMissingBean(OperationLogPointcutAdvisor.class)
     public OperationLogPointcutAdvisor operationLogPointcutAdvisor(OperationLogTemplate operationLogTemplate) {
         OperationLogPointcutAdvisor advisor = new OperationLogPointcutAdvisor();
         advisor.setPointcut(new OperationLogPointcut());
