@@ -5,13 +5,13 @@
 </p>
 
 ---
-基于 Spring Boot **3.x & 4.x**、JDK 17+ 的轻量级操作日志组件。**2.0.0** 彻底移除了 `@DiffSelector` 体系和 `java-object-diff` 依赖，内置零三方依赖的 JDK 17 原生 `DefaultDiffEngine`，并提供简洁可靠的三种 Diff 快照模式。
+基于 Spring Boot **3.x & 4.x**、JDK 17+ 的轻量级操作日志组件。**2.x** 彻底移除了 `@DiffSelector` 体系和 `java-object-diff` 依赖，内置零三方依赖的 JDK 17 原生 `DefaultDiffEngine`，并提供简洁可靠的三种 Diff 快照模式与全链路 SPI 扩展点。
 
 ```xml
 <dependency>
     <groupId>io.github.dk900912</groupId>
     <artifactId>oplog-spring-boot-starter</artifactId>
-    <version>2.0.0</version>
+    <version>2.1.0</version>
 </dependency>
 ```
 
@@ -20,10 +20,10 @@
 | Spring Boot 版本 | 支持情况 | 说明 |
 | --- | --- | --- |
 | **Spring Boot 2.x** | 不支持 | 本版本基于 JDK `17` 编译，仅注册 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 并使用 `@AutoConfiguration`（Boot 2.0–2.6 仅识别 `spring.factories` 且无该注解）。 |
-| **Spring Boot 3.x** | **已实测支持** | 默认构建基线为 **Spring Boot `3.5.16`**（Spring Framework `6.2.19`），全量 71/71 用例通过；无 `javax.*` / `jakarta.*` 硬耦合，使用 `DefaultParameterNameDiscoverer` 兼容 Boot 3.2+（请保留 `-parameters`）。 |
-| **Spring Boot 4.x** | **已实测支持** | 通过 Maven Profile **`-Pboot4`** 在 **Spring Boot `4.0.11`**（Spring Framework `7.0.12`）下全量 71/71 用例通过；已全面迁移至 **JSpecify** (`org.jspecify:jspecify:1.0.0`)，消除 Spring 7 `@Nullable` 废弃警告。 |
+| **Spring Boot 3.x** | **已实测支持** | 默认构建基线为 **Spring Boot `3.5.16`**（Spring Framework `6.2.19`），全量 80/80 用例通过；无 `javax.*` / `jakarta.*` 硬耦合，使用 `DefaultParameterNameDiscoverer` 兼容 Boot 3.2+（请保留 `-parameters`）。 |
+| **Spring Boot 4.x** | **已实测支持** | 通过 Maven Profile **`-Pboot4`** 在 **Spring Boot `4.0.11`**（Spring Framework `7.0.12`）下全量 80/80 用例通过；已全面迁移至 **JSpecify** (`org.jspecify:jspecify:1.0.0`)，消除 Spring 7 `@Nullable` 废弃警告。 |
 
-> WebFlux **同步**端点在 Boot 3 与 Boot 4 下均已通过集成测试；**2.0.0 暂不支持响应式 `Mono` / `Flux` 返回值**。
+> WebFlux **同步**端点在 Boot 3 与 Boot 4 下均已通过集成测试；**2.x 暂不支持响应式 `Mono` / `Flux` 返回值**。
 
 本地双版本验证命令：
 
@@ -407,7 +407,22 @@ spring:
       max-collection-size: 50
 ```
 
-## 6 2.0 升级要点
+## 6 版本演进要点
+
+### 2.1.0（扩展性增强 & 包解环）
+
+- **新增 `LogRecordCustomizer` SPI**（支持 `@Order` 自动装配与异常隔离）：可在 `persist(...)` 前统一注入 `traceId`、`operatorIp` 或自定义 `extensions` 字段；
+- **完善 `LogRecord` 与 `Operator` 模型**：
+  - `LogRecord` 新增 `errorMessage`（异常时自动填充异常消息，空消息回退异常类简名）与 `extensions`（`Map<String, Object>`，含 `putExtension` / null-safe `setExtensions` / Builder 方法），修正类 JavaDoc 为可变 Fluent DTO 说明；
+  - `Operator` 新增可选 `ip` 字段（三参构造器与 `withIp`），自动同步填充 `LogRecord.operatorIp`；
+- **新增 `OperationLogCallbackHandler` SPI**：消除 `OperationLogTemplate` 内部 `instanceof` 硬编码分派，支持自定义 `OperationLogCallback` 并按 `@Order` 自动装配（自定义 handler 优先于内置默认实现）；
+- **开放核心 Bean 覆盖与解析器/策略装配**：
+  - `OperationLogConfiguration` 为 `OperationLogTemplate` 与 `OperationLogPointcutAdvisor` 补充 `@ConditionalOnMissingBean`；
+  - `OperationLogTemplate` 新增 `setContextStrategy`（可通过 Spring Bean 注入自定义 `OperationLogContextStrategy`）及 `setSpelParser` / `setRequestMappingParser` / `setMetadataParser`；
+- **包解环**：消除 `context <-> support` 与 `model <-> support` 两条双向包循环依赖（移除 `MethodInvocationResult(OperationLogCallback, ...)` 构造器与无关 import）；
+- 全量测试增至 **80/80**（Spring Boot `3.5.16` 与 `4.0.11` 双矩阵均通过）。
+
+### 2.0.0 升级要点
 
 - 移除 `@DiffSelector`、`DiffSelectorMethod`、`DiffSelectorRegistry`、`DiffSelectorSupport` 及 `de.danielbechler:java-object-diff` 依赖；
 - `LogRecord.contentDiff` 升级为强类型 `List<FieldDiff>`，并新增 `contentDiffText`；
