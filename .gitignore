@@ -42,5 +42,8 @@ buildNumber.properties
 *.iml
 *.ipr
 
-# Others
+# Antigravity
 *.js
+
+# WorkBuddy
+.workbuddy/
