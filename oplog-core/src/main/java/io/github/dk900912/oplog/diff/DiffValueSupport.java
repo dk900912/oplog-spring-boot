@@ -35,6 +35,8 @@ final class DiffValueSupport {
 
     private static final Logger logger = LoggerFactory.getLogger(DiffValueSupport.class);
 
+    private static final MaskerRegistry DEFAULT_REGISTRY = new MaskerRegistry();
+
     private DiffValueSupport() {}
 
     static boolean isValueType(@Nullable Object value) {
@@ -136,7 +138,7 @@ final class DiffValueSupport {
                                      @Nullable MaskerRegistry registry) {
         MaskType fallback = mask == null ? MaskType.NONE : mask;
         if (maskName != null && !maskName.isBlank()) {
-            MaskerRegistry effectiveRegistry = registry == null ? MaskerRegistry.defaults() : registry;
+            MaskerRegistry effectiveRegistry = registry == null ? DEFAULT_REGISTRY : registry;
             ValueMasker resolved = effectiveRegistry.resolve(maskName);
             if (resolved != null) {
                 return resolved;
@@ -171,7 +173,18 @@ final class DiffValueSupport {
         if (value == null) {
             return null;
         }
-        Object masked = masker == null ? value : masker.mask(value);
+        Object masked;
+        if (masker == null) {
+            masked = value;
+        } else {
+            try {
+                masked = masker.mask(value);
+            } catch (RuntimeException ex) {
+                logger.warn("Custom ValueMasker '{}' failed while masking value of type {}: {}; falling back to '***'",
+                        masker.getClass().getName(), value.getClass().getName(), ex.getMessage());
+                masked = "***";
+            }
+        }
         if (masked instanceof String s && s.length() > options.maxStringLength()) {
             return s.substring(0, options.maxStringLength()) + "...";
         }

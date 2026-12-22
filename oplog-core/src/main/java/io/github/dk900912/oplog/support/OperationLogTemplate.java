@@ -249,7 +249,9 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
      * Delegates to {@link #setEndpointResolver(EndpointResolver)}.
      *
      * @param requestMappingParser the request mapping parser to use (must not be {@code null})
+     * @deprecated since 3.0.0 in favor of {@link #setEndpointResolver(EndpointResolver)}
      */
+    @Deprecated(since = "3.0.0")
     public void setRequestMappingParser(RequestMappingParser requestMappingParser) {
         setEndpointResolver(Objects.requireNonNull(requestMappingParser, "requestMappingParser must not be null"));
     }

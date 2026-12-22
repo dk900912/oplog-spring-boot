@@ -5,13 +5,13 @@
 </p>
 
 ---
-基于 Spring Boot **3.x & 4.x**、JDK 17+ 的轻量级操作日志组件。**2.x** 彻底移除了 `@DiffSelector` 体系和 `java-object-diff` 依赖，内置零三方依赖的 JDK 17 原生 `DefaultDiffEngine`，并提供简洁可靠的三种 Diff 快照模式与全链路 SPI 扩展点。
+基于 Spring Boot **3.x & 4.x**、JDK 17+ 的轻量级操作日志组件。**3.0.0** 实现了**全量 12 个核心包严格无环 DAG**，将零 Spring 依赖的 Diff 引擎提升至独立顶层包 `io.github.dk900912.oplog.diff`，并提供全链路可插拔 SPI（自定义脱敏、业务分类码、端点解析、回调处理器、记录增强器）。
 
 ```xml
 <dependency>
     <groupId>io.github.dk900912</groupId>
     <artifactId>oplog-spring-boot-starter</artifactId>
-    <version>2.1.0</version>
+    <version>3.0.0</version>
 </dependency>
 ```
 
@@ -20,10 +20,10 @@
 | Spring Boot 版本 | 支持情况 | 说明 |
 | --- | --- | --- |
 | **Spring Boot 2.x** | 不支持 | 本版本基于 JDK `17` 编译，仅注册 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 并使用 `@AutoConfiguration`（Boot 2.0–2.6 仅识别 `spring.factories` 且无该注解）。 |
-| **Spring Boot 3.x** | **已实测支持** | 默认构建基线为 **Spring Boot `3.5.16`**（Spring Framework `6.2.19`），全量 80/80 用例通过；无 `javax.*` / `jakarta.*` 硬耦合，使用 `DefaultParameterNameDiscoverer` 兼容 Boot 3.2+（请保留 `-parameters`）。 |
-| **Spring Boot 4.x** | **已实测支持** | 通过 Maven Profile **`-Pboot4`** 在 **Spring Boot `4.0.11`**（Spring Framework `7.0.12`）下全量 80/80 用例通过；已全面迁移至 **JSpecify** (`org.jspecify:jspecify:1.0.0`)，消除 Spring 7 `@Nullable` 废弃警告。 |
+| **Spring Boot 3.x** | **已实测支持** | 默认构建基线为 **Spring Boot `3.5.16`**（Spring Framework `6.2.19`），全量 96/96 用例通过；无 `javax.*` / `jakarta.*` 硬耦合，使用 `DefaultParameterNameDiscoverer` 兼容 Boot 3.2+（请保留 `-parameters`）。 |
+| **Spring Boot 4.x** | **已实测支持** | 通过 Maven Profile **`-Pboot4`** 在 **Spring Boot `4.0.11`**（Spring Framework `7.0.12`）下全量 96/96 用例通过；已全面迁移至 **JSpecify** (`org.jspecify:jspecify:1.0.0`)，消除 Spring 7 `@Nullable` 废弃警告。 |
 
-> WebFlux **同步**端点在 Boot 3 与 Boot 4 下均已通过集成测试；**2.x 暂不支持响应式 `Mono` / `Flux` 返回值**。
+> WebFlux **同步**端点在 Boot 3 与 Boot 4 下均已通过集成测试；**3.0.0 暂不支持响应式 `Mono` / `Flux` 返回值**。
 
 本地双版本验证命令：
 
@@ -408,6 +408,25 @@ spring:
 ```
 
 ## 6 版本演进要点
+
+### 3.0.0（严格 DAG 架构 & 全链路 SPI）
+
+- **破坏性包路径迁移（实现零循环依赖严格 DAG）**：
+  - `io.github.dk900912.oplog.support.diff.*` → `io.github.dk900912.oplog.diff.*`
+  - `io.github.dk900912.oplog.annotation.{DiffField, DiffIgnore, DiffKey}` → `io.github.dk900912.oplog.diff.{DiffField, DiffIgnore, DiffKey}`
+  - `oplog.diff` 包现已**零 Spring 依赖、零内部反向依赖**，DFS 全量检测 `oplog-core` 全部 12 个核心包 **0 个环**；
+- **可扩展脱敏 `ValueMasker` / `MaskerRegistry`**：
+  - `MaskType` 实现 `ValueMasker` 函数式接口；
+  - 新增线程安全 `MaskerRegistry`（支持 `@Bean` 自动装配与按名覆盖）；
+  - `@DiffField` 新增 `maskName()`（非空优先于 `mask()`，未知名称打 WARN 回退）；
+  - 自定义 `ValueMasker` 抛异常时 **fail-closed** 兜底为 `"***"`，既不泄露明文也不丢失同对象其他字段 Diff；
+- **可扩展操作分类 `bizCategoryCode`**：
+  - `BizCategory` 新增 `CUSTOM`；`@OperationLog.bizCategory()` 默认 `CUSTOM` 并新增 `bizCategoryCode`（如 `"APPROVE"`、`"DEPLOY"`）；
+  - `LogRecord` 新增 `operationCategoryCode` 与 `effectiveCategoryCode()`（自动 `trim()`）；编程式 `SimpleOperationLogCallback.Builder` 同步支持 `bizCategoryCode(...)`；
+- **隔离 Web 耦合 `EndpointResolver` SPI**：
+  - 新增 `EndpointResolver`（`RequestMappingParser` 实现之）并支持 `@ConditionalOnMissingBean` 自动装配；`OperationLogTemplate.setRequestMappingParser(...)` 已标记 `@Deprecated(since = "3.0.0")`；
+- **国际化 Diff 文本格式化**：`DefaultTextDiffFormatter` 新增 `english()`、`Locale` 与自定义分隔符构造；
+- 全量测试增至 **96/96**（Spring Boot `3.5.16` 与 `4.0.11` 双矩阵均通过）。
 
 ### 2.1.0（扩展性增强 & 包解环）
 

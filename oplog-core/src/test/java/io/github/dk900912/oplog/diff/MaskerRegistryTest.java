@@ -87,4 +87,24 @@ class MaskerRegistryTest {
         assertThat(snapshot).doesNotContainKey("EXTRA");
         assertThat(registry.asMap()).containsKey("EXTRA");
     }
+
+    @Test
+    void shouldFailClosedWhenCustomMaskerThrowsWithoutDroppingSiblingDiffs() {
+        MaskerRegistry registry = MaskerRegistry.defaults()
+                .register("BROKEN", v -> {
+                    throw new IllegalStateException("boom");
+                });
+        DefaultDiffEngine engine = new DefaultDiffEngine(registry);
+
+        record Sample(@DiffField(maskName = "BROKEN") String secret, String label) {}
+
+        var diffs = engine.diff(new Sample("raw-old", "before"), new Sample("raw-new", "after"));
+        assertThat(diffs).hasSize(2);
+        assertThat(diffs.get(0).fieldName()).isEqualTo("secret");
+        assertThat(diffs.get(0).before()).isEqualTo("***");
+        assertThat(diffs.get(0).after()).isEqualTo("***");
+        assertThat(diffs.get(1).fieldName()).isEqualTo("label");
+        assertThat(diffs.get(1).before()).isEqualTo("before");
+        assertThat(diffs.get(1).after()).isEqualTo("after");
+    }
 }

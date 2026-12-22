@@ -9,6 +9,7 @@ jobs:
   test:
     name: Test (${{ matrix.label }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -25,5 +26,20 @@ jobs:
           java-version: "17"
           distribution: temurin
           cache: maven
+      - name: Configure Maven Central mirror to avoid HTTP 429 on shared runners
+        run: |
+          mkdir -p ~/.m2
+          cat <<'EOF' > ~/.m2/settings.xml
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>gcs-maven-central-mirror</id>
+                <name>Google Maven Central mirror</name>
+                <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+                <mirrorOf>central</mirrorOf>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
       - name: Run Maven tests
-        run: mvn -B ${{ matrix.profile }} test
+        run: mvn -B -Daether.connector.http.retryHandler.count=5 -Dmaven.wagon.http.retryHandler.count=5 ${{ matrix.profile }} test

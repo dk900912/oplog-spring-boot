@@ -143,7 +143,7 @@ public class LogRecord {
      */
     public @Nullable String effectiveCategoryCode() {
         if (operationCategoryCode != null && !operationCategoryCode.isBlank()) {
-            return operationCategoryCode;
+            return operationCategoryCode.trim();
         }
         return operationCategory == null ? null : operationCategory.name();
     }
