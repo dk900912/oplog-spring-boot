@@ -1,5 +1,12 @@
 package io.github.dk900912.oplog.autoconfigure;
 
+import io.github.dk900912.oplog.diff.DefaultDiffEngine;
+import io.github.dk900912.oplog.diff.DefaultTextDiffFormatter;
+import io.github.dk900912.oplog.diff.DiffEngine;
+import io.github.dk900912.oplog.diff.DiffFormatter;
+import io.github.dk900912.oplog.diff.MaskerRegistry;
+import io.github.dk900912.oplog.parser.EndpointResolver;
+import io.github.dk900912.oplog.parser.RequestMappingParser;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.OperatorService;
@@ -7,10 +14,7 @@ import io.github.dk900912.oplog.service.impl.DefaultLogRecordPersistenceService;
 import io.github.dk900912.oplog.service.impl.DefaultOperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.impl.DefaultOperatorService;
 import io.github.dk900912.oplog.support.OperationLogTemplate;
-import io.github.dk900912.oplog.support.diff.DefaultDiffEngine;
-import io.github.dk900912.oplog.support.diff.DefaultTextDiffFormatter;
-import io.github.dk900912.oplog.support.diff.DiffEngine;
-import io.github.dk900912.oplog.support.diff.DiffFormatter;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfigureOrder;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
@@ -27,9 +31,9 @@ import static io.github.dk900912.oplog.autoconfigure.OpLogProperties.OPLOG_PREFI
  * Spring Boot auto-configuration for the operation logging starter.
  *
  * <p>Registers default fallback SPI beans ({@link OperationResultAnalyzerService},
- * {@link OperatorService}, {@link LogRecordPersistenceService}, {@link DiffEngine},
- * and {@link DiffFormatter}) and enables {@link OperationLogConfiguration} when
- * not already imported via {@link EnableOperationLog}.
+ * {@link OperatorService}, {@link LogRecordPersistenceService}, {@link MaskerRegistry},
+ * {@link DiffEngine}, {@link DiffFormatter}, and {@link EndpointResolver}) and enables
+ * {@link OperationLogConfiguration} when not already imported via {@link EnableOperationLog}.
  *
  * @author dukui
  */
@@ -59,15 +63,27 @@ public class OperationLogAutoConfiguration {
     }
 
     @Bean
+    @ConditionalOnMissingBean(MaskerRegistry.class)
+    public MaskerRegistry operationLogMaskerRegistry() {
+        return MaskerRegistry.defaults();
+    }
+
+    @Bean
     @ConditionalOnMissingBean(DiffEngine.class)
-    public DiffEngine operationLogDiffEngine() {
-        return new DefaultDiffEngine();
+    public DiffEngine operationLogDiffEngine(ObjectProvider<MaskerRegistry> maskerRegistry) {
+        return new DefaultDiffEngine(maskerRegistry.getIfAvailable(MaskerRegistry::defaults));
     }
 
     @Bean
     @ConditionalOnMissingBean(DiffFormatter.class)
     public DiffFormatter operationLogDiffFormatter() {
         return new DefaultTextDiffFormatter();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean(EndpointResolver.class)
+    public EndpointResolver operationLogEndpointResolver() {
+        return new RequestMappingParser();
     }
 
     @Configuration(proxyBeanMethods = false)

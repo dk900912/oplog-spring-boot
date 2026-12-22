@@ -1,7 +1,7 @@
 package io.github.dk900912.oplog.autoconfigure;
 
-import io.github.dk900912.oplog.support.diff.DiffMode;
-import io.github.dk900912.oplog.support.diff.DiffOptions;
+import io.github.dk900912.oplog.diff.DiffMode;
+import io.github.dk900912.oplog.diff.DiffOptions;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.NestedConfigurationProperty;
 

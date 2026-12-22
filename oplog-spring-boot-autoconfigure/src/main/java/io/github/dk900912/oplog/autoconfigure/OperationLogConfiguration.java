@@ -4,6 +4,14 @@ import io.github.dk900912.oplog.advisor.OperationLogPointcutAdvisor;
 import io.github.dk900912.oplog.advisor.advice.OperationLogInterceptor;
 import io.github.dk900912.oplog.advisor.pointcut.OperationLogPointcut;
 import io.github.dk900912.oplog.context.OperationLogContextStrategy;
+import io.github.dk900912.oplog.diff.DefaultDiffEngine;
+import io.github.dk900912.oplog.diff.DefaultTextDiffFormatter;
+import io.github.dk900912.oplog.diff.DiffEngine;
+import io.github.dk900912.oplog.diff.DiffFormatter;
+import io.github.dk900912.oplog.diff.DiffOptions;
+import io.github.dk900912.oplog.diff.MaskerRegistry;
+import io.github.dk900912.oplog.parser.EndpointResolver;
+import io.github.dk900912.oplog.parser.RequestMappingParser;
 import io.github.dk900912.oplog.service.LogRecordCustomizer;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
@@ -13,11 +21,6 @@ import io.github.dk900912.oplog.service.impl.DefaultOperationResultAnalyzerServi
 import io.github.dk900912.oplog.service.impl.DefaultOperatorService;
 import io.github.dk900912.oplog.support.OperationLogCallbackHandler;
 import io.github.dk900912.oplog.support.OperationLogTemplate;
-import io.github.dk900912.oplog.support.diff.DefaultDiffEngine;
-import io.github.dk900912.oplog.support.diff.DefaultTextDiffFormatter;
-import io.github.dk900912.oplog.support.diff.DiffEngine;
-import io.github.dk900912.oplog.support.diff.DiffFormatter;
-import io.github.dk900912.oplog.support.diff.DiffOptions;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.BeanDefinition;
@@ -72,8 +75,10 @@ public class OperationLogConfiguration implements ImportAware {
     public OperationLogTemplate operationLogTemplate(ObjectProvider<OperatorService> operatorService,
                                                      ObjectProvider<LogRecordPersistenceService> logRecordPersistenceService,
                                                      ObjectProvider<OperationResultAnalyzerService> operationResultAnalyzerService,
+                                                     ObjectProvider<MaskerRegistry> maskerRegistry,
                                                      ObjectProvider<DiffEngine> diffEngine,
                                                      ObjectProvider<DiffFormatter> diffFormatter,
+                                                     ObjectProvider<EndpointResolver> endpointResolver,
                                                      ObjectProvider<LogRecordCustomizer> logRecordCustomizers,
                                                      ObjectProvider<OperationLogCallbackHandler> callbackHandlers,
                                                      ObjectProvider<OperationLogContextStrategy> contextStrategy) {
@@ -82,8 +87,10 @@ public class OperationLogConfiguration implements ImportAware {
         template.setOperatorService(operatorService.getIfAvailable(DefaultOperatorService::new));
         template.setLogRecordPersistenceService(logRecordPersistenceService.getIfAvailable(DefaultLogRecordPersistenceService::new));
         template.setOperationResultAnalyzerService(operationResultAnalyzerService.getIfAvailable(DefaultOperationResultAnalyzerService::new));
-        template.setDiffEngine(diffEngine.getIfAvailable(DefaultDiffEngine::new));
+        template.setDiffEngine(diffEngine.getIfAvailable(
+                () -> new DefaultDiffEngine(maskerRegistry.getIfAvailable(MaskerRegistry::defaults))));
         template.setDiffFormatter(diffFormatter.getIfAvailable(DefaultTextDiffFormatter::new));
+        template.setEndpointResolver(endpointResolver.getIfAvailable(RequestMappingParser::new));
         template.setLogRecordCustomizers(logRecordCustomizers.orderedStream().toList());
         List<OperationLogCallbackHandler> orderedHandlers = callbackHandlers.orderedStream().toList();
         if (!orderedHandlers.isEmpty()) {

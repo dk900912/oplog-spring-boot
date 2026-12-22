@@ -1,10 +1,13 @@
 package io.github.dk900912.oplog.autoconfigure;
 
-import io.github.dk900912.oplog.annotation.DiffField;
 import io.github.dk900912.oplog.annotation.OperationLog;
 import io.github.dk900912.oplog.context.OperationLogContext;
 import io.github.dk900912.oplog.context.OperationLogDiffContext;
 import io.github.dk900912.oplog.context.OperationLogSynchronizationManager;
+import io.github.dk900912.oplog.diff.ChangeType;
+import io.github.dk900912.oplog.diff.DiffField;
+import io.github.dk900912.oplog.diff.FieldDiff;
+import io.github.dk900912.oplog.diff.MaskType;
 import io.github.dk900912.oplog.model.BizCategory;
 import io.github.dk900912.oplog.model.LogRecord;
 import io.github.dk900912.oplog.model.OperationLogInfo;
@@ -12,9 +15,6 @@ import io.github.dk900912.oplog.model.Operator;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.OperatorService;
-import io.github.dk900912.oplog.support.diff.ChangeType;
-import io.github.dk900912.oplog.support.diff.FieldDiff;
-import io.github.dk900912.oplog.support.diff.MaskType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;

@@ -5,10 +5,17 @@ import io.github.dk900912.oplog.advisor.advice.OperationLogInterceptor;
 import io.github.dk900912.oplog.advisor.pointcut.OperationLogPointcut;
 import io.github.dk900912.oplog.annotation.OperationLog;
 import io.github.dk900912.oplog.context.OperationLogContext;
+import io.github.dk900912.oplog.diff.ChangeType;
+import io.github.dk900912.oplog.diff.DiffEngine;
+import io.github.dk900912.oplog.diff.DiffField;
+import io.github.dk900912.oplog.diff.DiffFormatter;
+import io.github.dk900912.oplog.diff.FieldDiff;
+import io.github.dk900912.oplog.diff.MaskerRegistry;
 import io.github.dk900912.oplog.model.BizCategory;
 import io.github.dk900912.oplog.model.LogRecord;
 import io.github.dk900912.oplog.model.OperationLogInfo;
 import io.github.dk900912.oplog.model.Operator;
+import io.github.dk900912.oplog.parser.EndpointResolver;
 import io.github.dk900912.oplog.service.LogRecordCustomizer;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
@@ -16,10 +23,6 @@ import io.github.dk900912.oplog.service.OperatorService;
 import io.github.dk900912.oplog.support.OperationLogCallback;
 import io.github.dk900912.oplog.support.OperationLogCallbackHandler;
 import io.github.dk900912.oplog.support.OperationLogTemplate;
-import io.github.dk900912.oplog.support.diff.ChangeType;
-import io.github.dk900912.oplog.support.diff.DiffEngine;
-import io.github.dk900912.oplog.support.diff.DiffFormatter;
-import io.github.dk900912.oplog.support.diff.FieldDiff;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.aop.AopAutoConfiguration;
@@ -272,6 +275,61 @@ class OperationLogAutoConfigurationTest {
                     assertThat(record.getOperationTarget()).isEqualTo("CUSTOM_CB");
                     assertThat(record.getBizNo()).isEqualTo("CB-42");
                     assertThat(record.isOperationResult()).isTrue();
+                });
+    }
+
+    @Test
+    void shouldOverrideDefaultMaskerRegistryAndMaskCustomMaskName() {
+        contextRunner
+                .withUserConfiguration(CustomMaskerRegistryConfig.class)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(MaskerRegistry.class);
+                    assertThat(context.getBean(MaskerRegistry.class))
+                            .isSameAs(context.getBean("customMaskerRegistry"));
+
+                    context.getBean(TokenService.class).rotate(12L, "secret-token-new");
+
+                    List<LogRecord> records = context.getBean(InMemoryPersistence.class).records;
+                    assertThat(records).hasSize(1);
+                    LogRecord record = records.get(0);
+                    assertThat(record.getContentDiff()).hasSize(1);
+                    FieldDiff diff = record.getContentDiff().get(0);
+                    assertThat(diff.path()).isEqualTo("apiToken");
+                    assertThat(diff.before()).isEqualTo("tok_***:old");
+                    assertThat(diff.after()).isEqualTo("tok_***:new");
+                });
+    }
+
+    @Test
+    void shouldOverrideDefaultEndpointResolverAndPopulateRequestMapping() {
+        contextRunner
+                .withUserConfiguration(SampleAppConfig.class, CustomEndpointResolverConfig.class)
+                .run(context -> {
+                    assertThat(context).hasSingleBean(EndpointResolver.class);
+                    assertThat(context.getBean(EndpointResolver.class))
+                            .isSameAs(context.getBean("customEndpointResolver"));
+
+                    context.getBean(OrderService.class).updateOrder(13L, "paid");
+
+                    List<LogRecord> records = context.getBean(InMemoryPersistence.class).records;
+                    assertThat(records).hasSize(1);
+                    assertThat(records.get(0).getRequestMapping()).isEqualTo("CUSTOM updateOrder");
+                });
+    }
+
+    @Test
+    void shouldPopulateOperationCategoryCodeAndEffectiveCategoryCode() {
+        contextRunner
+                .withUserConfiguration(ApprovalAppConfig.class)
+                .run(context -> {
+                    context.getBean(ApprovalService.class).approve(21L);
+
+                    List<LogRecord> records = context.getBean(InMemoryPersistence.class).records;
+                    assertThat(records).hasSize(1);
+                    LogRecord record = records.get(0);
+                    assertThat(record.getOperationCategory()).isEqualTo(BizCategory.CUSTOM);
+                    assertThat(record.getOperationCategoryCode()).isEqualTo("APPROVE");
+                    assertThat(record.effectiveCategoryCode()).isEqualTo("APPROVE");
                 });
     }
 
@@ -562,6 +620,99 @@ class OperationLogAutoConfigurationTest {
         )
         public PaymentSnapshot pay(Long id, String status) {
             return new PaymentSnapshot(id, status);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomMaskerRegistryConfig {
+        @Bean
+        OperatorService operatorService() {
+            return () -> new Operator("u3", "Dana");
+        }
+
+        @Bean
+        InMemoryPersistence logRecordPersistenceService() {
+            return new InMemoryPersistence();
+        }
+
+        @Bean
+        MaskerRegistry customMaskerRegistry() {
+            return MaskerRegistry.defaults().register("API_TOKEN", value -> {
+                if (value == null) {
+                    return null;
+                }
+                String text = value.toString();
+                String suffix = text.length() <= 3 ? text : text.substring(text.length() - 3);
+                return "tok_***:" + suffix;
+            });
+        }
+
+        @Bean
+        TokenRepo tokenRepo() {
+            return new TokenRepo();
+        }
+
+        @Bean
+        TokenService tokenService() {
+            return new TokenService();
+        }
+    }
+
+    public record TokenSnapshot(@DiffField(name = "API Token", maskName = "API_TOKEN") String apiToken) {}
+
+    public static class TokenRepo {
+        public TokenSnapshot find(Long id) {
+            return new TokenSnapshot("secret-token-old");
+        }
+    }
+
+    public static class TokenService {
+        @OperationLog(
+                bizCategory = BizCategory.UPDATE,
+                bizTarget = "TOKEN",
+                bizNo = "#id",
+                before = "@tokenRepo.find(#id)",
+                after = "#result"
+        )
+        public TokenSnapshot rotate(Long id, String newToken) {
+            return new TokenSnapshot(newToken);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class CustomEndpointResolverConfig {
+        @Bean
+        EndpointResolver customEndpointResolver() {
+            return (method, targetClass) -> "CUSTOM " + method.getName();
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    static class ApprovalAppConfig {
+        @Bean
+        OperatorService operatorService() {
+            return () -> new Operator("u4", "Eve");
+        }
+
+        @Bean
+        InMemoryPersistence logRecordPersistenceService() {
+            return new InMemoryPersistence();
+        }
+
+        @Bean
+        ApprovalService approvalService() {
+            return new ApprovalService();
+        }
+    }
+
+    public static class ApprovalService {
+        @OperationLog(
+                bizCategoryCode = "APPROVE",
+                bizTarget = "CONTRACT",
+                bizNo = "#id"
+        )
+        public void approve(Long id) {
+            // no-op
         }
     }
 }
