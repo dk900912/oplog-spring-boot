@@ -17,6 +17,4 @@
 
 ## 介绍视频
 
-<video src="https://github.com/dk900912/oplog-spring-boot/raw/main/video/oplog-spring-boot-3.0.0.mp4" controls width="100%"></video>
-
-[▶ 点击播放 / 下载 oplog-spring-boot 3.0.0 介绍视频](video/oplog-spring-boot-3.0.0.mp4)
+https://github.com/user-attachments/assets/f45cafc9-e79f-41e6-bc37-a3d517c81452
