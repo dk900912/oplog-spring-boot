@@ -1,5 +1,7 @@
 package io.github.dk900912.oplog.model;
 
+import org.jspecify.annotations.Nullable;
+
 import java.util.StringJoiner;
 
 /**
@@ -14,12 +16,20 @@ public class Operator {
 
     private String operatorName;
 
+    private @Nullable String ip;
+
     public Operator() {
     }
 
     public Operator(String operatorId, String operatorName) {
         this.operatorId = operatorId;
         this.operatorName = operatorName;
+    }
+
+    public Operator(String operatorId, String operatorName, @Nullable String ip) {
+        this.operatorId = operatorId;
+        this.operatorName = operatorName;
+        this.ip = ip;
     }
 
     public String getOperatorId() {
@@ -38,11 +48,20 @@ public class Operator {
         this.operatorName = operatorName;
     }
 
+    public @Nullable String getIp() {
+        return ip;
+    }
+
+    public void setIp(@Nullable String ip) {
+        this.ip = ip;
+    }
+
     @Override
     public String toString() {
         return new StringJoiner(", ", "[", "]")
                 .add("operatorId='" + operatorId + "'")
                 .add("operatorName='" + operatorName + "'")
+                .add("ip='" + ip + "'")
                 .toString();
     }
 
@@ -55,6 +74,8 @@ public class Operator {
         private String operatorId;
 
         private String operatorName;
+
+        private @Nullable String ip;
 
         private OperatorBuilder() {
         }
@@ -69,6 +90,11 @@ public class Operator {
             return this;
         }
 
+        public OperatorBuilder withIp(@Nullable String ip) {
+            this.ip = ip;
+            return this;
+        }
+
         /**
          * build operator
          *
@@ -78,6 +104,7 @@ public class Operator {
             Operator operator = new Operator();
             operator.setOperatorId(operatorId);
             operator.setOperatorName(operatorName);
+            operator.setIp(ip);
             return operator;
         }
     }

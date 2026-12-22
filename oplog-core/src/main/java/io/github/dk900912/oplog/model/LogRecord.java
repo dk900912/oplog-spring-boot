@@ -1,15 +1,23 @@
 package io.github.dk900912.oplog.model;
 
 import io.github.dk900912.oplog.support.diff.FieldDiff;
+import org.jspecify.annotations.Nullable;
 
 import java.time.LocalDateTime;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.StringJoiner;
 
 /**
- * Immutable-style audit log record produced for each {@code @OperationLog} invocation or
+ * Mutable fluent audit log DTO produced for each {@code @OperationLog} invocation or
  * {@link io.github.dk900912.oplog.support.OperationLogTemplate#execute} call.
+ * <p>
+ * Instances are safe to enrich before or during persistence (for example, via
+ * {@link io.github.dk900912.oplog.service.LogRecordCustomizer}), but callers should avoid
+ * concurrent mutation after handing the record off to
+ * {@link io.github.dk900912.oplog.service.LogRecordPersistenceService#persist(LogRecord)}.
  * <p>
  * Its {@link #toString()} intentionally omits {@code previousContent} and {@code currentContent}
  * so raw snapshots are not leaked into application logs.
@@ -49,6 +57,10 @@ public class LogRecord {
     private List<FieldDiff> contentDiff = Collections.emptyList();
 
     private String contentDiffText;
+
+    private @Nullable String errorMessage;
+
+    private Map<String, Object> extensions = new LinkedHashMap<>();
 
     public String getOperationLogId() {
         return operationLogId;
@@ -194,6 +206,31 @@ public class LogRecord {
         return this;
     }
 
+    public @Nullable String getErrorMessage() {
+        return errorMessage;
+    }
+
+    public LogRecord setErrorMessage(@Nullable String errorMessage) {
+        this.errorMessage = errorMessage;
+        return this;
+    }
+
+    public Map<String, Object> getExtensions() {
+        return extensions;
+    }
+
+    public LogRecord setExtensions(@Nullable Map<String, Object> extensions) {
+        this.extensions = extensions == null ? new LinkedHashMap<>() : new LinkedHashMap<>(extensions);
+        return this;
+    }
+
+    public LogRecord putExtension(@Nullable String key, @Nullable Object value) {
+        if (key != null && !key.isBlank()) {
+            this.extensions.put(key, value);
+        }
+        return this;
+    }
+
     @Override
     public String toString() {
         return new StringJoiner(", ", "[", "]")
@@ -211,6 +248,8 @@ public class LogRecord {
                 .add("targetExecutionTime='" + targetExecutionTime + "'")
                 .add("contentDiff=" + contentDiff)
                 .add("contentDiffText='" + contentDiffText + "'")
+                .add("errorMessage='" + errorMessage + "'")
+                .add("extensions=" + extensions)
                 .toString();
     }
 
@@ -251,6 +290,10 @@ public class LogRecord {
         private List<FieldDiff> contentDiff = Collections.emptyList();
 
         private String contentDiffText;
+
+        private @Nullable String errorMessage;
+
+        private Map<String, Object> extensions = new LinkedHashMap<>();
 
         private LogRecordBuilder() {}
 
@@ -334,6 +377,23 @@ public class LogRecord {
             return this;
         }
 
+        public LogRecordBuilder withErrorMessage(@Nullable String errorMessage) {
+            this.errorMessage = errorMessage;
+            return this;
+        }
+
+        public LogRecordBuilder withExtensions(@Nullable Map<String, Object> extensions) {
+            this.extensions = extensions == null ? new LinkedHashMap<>() : new LinkedHashMap<>(extensions);
+            return this;
+        }
+
+        public LogRecordBuilder withExtension(@Nullable String key, @Nullable Object value) {
+            if (key != null && !key.isBlank()) {
+                this.extensions.put(key, value);
+            }
+            return this;
+        }
+
         public LogRecord build() {
             return new LogRecord()
                     .setOperationLogId(operationLogId)
@@ -351,7 +411,9 @@ public class LogRecord {
                     .setPreviousContent(previousContent)
                     .setCurrentContent(currentContent)
                     .setContentDiff(contentDiff)
-                    .setContentDiffText(contentDiffText);
+                    .setContentDiffText(contentDiffText)
+                    .setErrorMessage(errorMessage)
+                    .setExtensions(extensions);
         }
     }
 }

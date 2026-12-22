@@ -71,16 +71,32 @@ class CoreContractsAndModelsTest {
         Operator op1 = new Operator();
         op1.setOperatorId("id1");
         op1.setOperatorName("Alice");
-        Operator op2 = Operator.builder().withOperatorId("id2").withOperatorName("Bob").build();
+        op1.setIp("10.0.0.1");
+        Operator op2 = Operator.builder().withOperatorId("id2").withOperatorName("Bob").withIp("10.0.0.2").build();
+        Operator op3 = new Operator("id3", "Carol", "10.0.0.3");
         assertThat(op1.getOperatorId()).isEqualTo("id1");
         assertThat(op1.getOperatorName()).isEqualTo("Alice");
-        assertThat(op1.toString()).contains("id1", "Alice");
+        assertThat(op1.getIp()).isEqualTo("10.0.0.1");
+        assertThat(op1.toString()).contains("id1", "Alice", "10.0.0.1");
         assertThat(op2.getOperatorId()).isEqualTo("id2");
         assertThat(op2.getOperatorName()).isEqualTo("Bob");
+        assertThat(op2.getIp()).isEqualTo("10.0.0.2");
+        assertThat(op3.getIp()).isEqualTo("10.0.0.3");
 
-        // LogRecord default contentDiff matches builder & all fields round-trip
+        // LogRecord default contentDiff & extensions match builder & all fields round-trip
         LogRecord blank = new LogRecord();
         assertThat(blank.getContentDiff()).isEmpty();
+        assertThat(blank.getErrorMessage()).isNull();
+        assertThat(blank.getExtensions()).isEmpty();
+        blank.putExtension(null, "ignored")
+                .putExtension("   ", "ignored")
+                .putExtension("traceId", "tr-1");
+        assertThat(blank.getExtensions()).containsEntry("traceId", "tr-1").hasSize(1);
+        blank.setExtensions(null);
+        assertThat(blank.getExtensions()).isEmpty();
+
+        Map<String, Object> sourceExt = new java.util.LinkedHashMap<>();
+        sourceExt.put("source", "api");
         LocalDateTime now = LocalDateTime.now();
         LogRecord built = LogRecord.builder()
                 .withOperationLogId("log-1")
@@ -98,13 +114,21 @@ class CoreContractsAndModelsTest {
                 .withPreviousContent("SECRET_PREV")
                 .withCurrentContent("SECRET_CURR")
                 .withContentDiffText("changed")
+                .withErrorMessage("boom")
+                .withExtensions(sourceExt)
+                .withExtension("traceId", "tr-42")
+                .withExtension(" ", "skip")
                 .build();
+        sourceExt.put("mutated", true);
         assertThat(built.getOperationLogId()).isEqualTo("log-1");
         assertThat(built.getOperatorIp()).isEqualTo("127.0.0.1");
         assertThat(built.getOperationTime()).isEqualTo(now);
         assertThat(built.getTargetExecutionTime()).isEqualTo(12L);
         assertThat(built.getRequestMapping()).isEqualTo("PUT /orders/42");
-        assertThat(built.toString()).contains("log-1", "127.0.0.1", "changed")
+        assertThat(built.getErrorMessage()).isEqualTo("boom");
+        assertThat(built.getExtensions()).containsEntry("source", "api").containsEntry("traceId", "tr-42")
+                .doesNotContainKey("mutated").hasSize(2);
+        assertThat(built.toString()).contains("log-1", "127.0.0.1", "changed", "boom", "traceId=tr-42")
                 .doesNotContain("SECRET_PREV", "SECRET_CURR");
 
         // MethodInvocationResult all constructors & setters
@@ -113,14 +137,7 @@ class CoreContractsAndModelsTest {
         assertThat(r1.getMethodInvocation()).isNull();
         assertThat(r1.getResult()).isEqualTo("res");
         assertThat(r1.getPerformance()).isSameAs(sw);
-        SimpleOperationLogCallback<String, RuntimeException> simpleCb =
-                new SimpleOperationLogCallback<>(BizCategory.FIND, "T", "1") {
-                    @Override
-                    protected String doBizAction() {
-                        return "ok";
-                    }
-                };
-        MethodInvocationResult r2 = new MethodInvocationResult(simpleCb, "r", null, sw);
+        MethodInvocationResult r2 = new MethodInvocationResult((MethodInvocation) null, "r", null, sw);
         assertThat(r2.getMethodInvocation()).isNull();
         r2.setResult("r2");
         r2.setThrowable(new RuntimeException("e"));

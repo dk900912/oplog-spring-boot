@@ -1,6 +1,5 @@
 package io.github.dk900912.oplog.context;
 
-import io.github.dk900912.oplog.support.OperationLogOperations;
 import org.springframework.util.ClassUtils;
 import org.springframework.util.StringUtils;
 
@@ -11,7 +10,7 @@ import static io.github.dk900912.oplog.constant.Constants.DEFAULT_CONTEXT_STRATE
 
 /**
  * The methods {@link #clear()} and {@link #register(OperationLogContext)}
- * should not be used except internally by {@link OperationLogOperations} implementations.
+ * should not be used except internally by {@link io.github.dk900912.oplog.support.OperationLogOperations} implementations.
  *
  * @author dukui
  */
