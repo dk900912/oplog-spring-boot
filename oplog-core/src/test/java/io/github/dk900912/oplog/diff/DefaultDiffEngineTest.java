@@ -1,8 +1,5 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
-import io.github.dk900912.oplog.annotation.DiffField;
-import io.github.dk900912.oplog.annotation.DiffIgnore;
-import io.github.dk900912.oplog.annotation.DiffKey;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;

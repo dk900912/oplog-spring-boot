@@ -1,8 +1,8 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -21,10 +22,11 @@ import java.util.concurrent.ConcurrentHashMap;
  * Zero-dependency JDK 17 native {@link DiffEngine} implementation.
  * <p>
  * Supports POJOs (with inheritance), JDK 17 {@code record}s, {@link Map}s, {@link Collection}s
- * (key-based matching via {@link io.github.dk900912.oplog.annotation.DiffKey} and order-preserving
- * frequency diff for simple values), arrays, cycle detection, {@link java.math.BigDecimal} numeric
- * equality, null/empty equivalence, field masking (including element-wise masking on collections),
- * date formatting, and size truncation.
+ * (key-based matching via {@link DiffKey} and order-preserving frequency diff for simple values),
+ * arrays, cycle detection, {@link java.math.BigDecimal} numeric equality, null/empty equivalence,
+ * field masking (built-in {@link MaskType} and named {@link ValueMasker} strategies via
+ * {@link MaskerRegistry}, including element-wise masking on collections), date formatting, and
+ * size truncation.
  *
  * @author dukui
  */
@@ -32,7 +34,36 @@ public class DefaultDiffEngine implements DiffEngine {
 
     private static final Logger logger = LoggerFactory.getLogger(DefaultDiffEngine.class);
 
+    private static final Object EMPTY_SENTINEL = new Object();
+
     private final ConcurrentHashMap<Class<?>, DiffClassMetadata> metadataCache = new ConcurrentHashMap<>(128);
+
+    private volatile MaskerRegistry maskerRegistry;
+
+    /**
+     * Creates a diff engine backed by a fresh default {@link MaskerRegistry}.
+     */
+    public DefaultDiffEngine() {
+        this(new MaskerRegistry());
+    }
+
+    /**
+     * Creates a diff engine backed by the supplied {@link MaskerRegistry}.
+     *
+     * @param maskerRegistry the masker registry used to resolve {@link DiffField#maskName()}
+     */
+    public DefaultDiffEngine(MaskerRegistry maskerRegistry) {
+        this.maskerRegistry = Objects.requireNonNull(maskerRegistry, "maskerRegistry must not be null");
+    }
+
+    /**
+     * Replaces the {@link MaskerRegistry} used to resolve named maskers.
+     *
+     * @param maskerRegistry the new masker registry, must not be {@code null}
+     */
+    public void setMaskerRegistry(MaskerRegistry maskerRegistry) {
+        this.maskerRegistry = Objects.requireNonNull(maskerRegistry, "maskerRegistry must not be null");
+    }
 
     @Override
     public List<FieldDiff> diff(@Nullable Object before, @Nullable Object after, DiffOptions options) {
@@ -50,18 +81,21 @@ public class DefaultDiffEngine implements DiffEngine {
             return Collections.emptyList();
         }
 
+        MaskerRegistry activeRegistry = this.maskerRegistry;
         List<FieldDiff> results = new ArrayList<>();
         if (before == null) {
-            collectSingleSide(after, "", ChangeType.ADDED, effectiveOptions, results, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+            collectSingleSide(after, "", ChangeType.ADDED, effectiveOptions, results,
+                    Collections.newSetFromMap(new IdentityHashMap<>()), 0, activeRegistry);
             return results;
         }
         if (after == null) {
-            collectSingleSide(before, "", ChangeType.REMOVED, effectiveOptions, results, Collections.newSetFromMap(new IdentityHashMap<>()), 0);
+            collectSingleSide(before, "", ChangeType.REMOVED, effectiveOptions, results,
+                    Collections.newSetFromMap(new IdentityHashMap<>()), 0, activeRegistry);
             return results;
         }
 
         Deque<Object[]> activePairs = new ArrayDeque<>();
-        compareValues(before, after, "", "", "", MaskType.NONE, "", effectiveOptions, results, activePairs, 0);
+        compareValues(before, after, "", "", "", MaskType.NONE, "", effectiveOptions, results, activePairs, 0, activeRegistry);
         return results;
     }
 
@@ -70,12 +104,13 @@ public class DefaultDiffEngine implements DiffEngine {
                                String path,
                                String fieldName,
                                String displayName,
-                               MaskType mask,
+                               ValueMasker masker,
                                String dateFormat,
                                DiffOptions options,
                                List<FieldDiff> results,
                                Deque<Object[]> activePairs,
-                               int depth) {
+                               int depth,
+                               MaskerRegistry registry) {
         if (before == after) {
             return;
         }
@@ -85,18 +120,18 @@ public class DefaultDiffEngine implements DiffEngine {
             return;
         }
         if (before == null) {
-            emitSingleOrScalar(after, path, fieldName, displayName, ChangeType.ADDED, mask, dateFormat, options, results, depth);
+            emitSingleOrScalar(after, path, fieldName, displayName, ChangeType.ADDED, masker, dateFormat, options, results, depth, registry);
             return;
         }
         if (after == null) {
-            emitSingleOrScalar(before, path, fieldName, displayName, ChangeType.REMOVED, mask, dateFormat, options, results, depth);
+            emitSingleOrScalar(before, path, fieldName, displayName, ChangeType.REMOVED, masker, dateFormat, options, results, depth, registry);
             return;
         }
 
         if (DiffValueSupport.isValueType(before) || DiffValueSupport.isValueType(after)) {
             if (!DiffValueSupport.valuesEqual(before, after, options.treatNullAsEmpty())) {
                 results.add(DiffValueSupport.buildFieldDiff(
-                        path, fieldName, displayName, ChangeType.CHANGED, before, after, mask, dateFormat, options));
+                        path, fieldName, displayName, ChangeType.CHANGED, before, after, masker, dateFormat, options));
             }
             return;
         }
@@ -105,12 +140,12 @@ public class DefaultDiffEngine implements DiffEngine {
             if (shouldStopRecursing(depth, options)) {
                 if (!mapsValueEqual(mapBefore, mapAfter, options.treatNullAsEmpty())) {
                     results.add(DiffValueSupport.buildFieldDiff(
-                            path, fieldName, displayName, ChangeType.CHANGED, before, after, mask, dateFormat, options));
+                            path, fieldName, displayName, ChangeType.CHANGED, before, after, masker, dateFormat, options));
                 }
                 return;
             }
             withCycleGuard(before, after, activePairs, () ->
-                    compareMaps(mapBefore, mapAfter, path, options, results, activePairs, depth + 1));
+                    compareMaps(mapBefore, mapAfter, path, options, results, activePairs, depth + 1, registry));
             return;
         }
 
@@ -120,33 +155,33 @@ public class DefaultDiffEngine implements DiffEngine {
             List<Object> listBefore = DiffValueSupport.toList(before);
             List<Object> listAfter = DiffValueSupport.toList(after);
             if (shouldStopRecursing(depth, options)) {
-                if (!listsValueEqual(listBefore, listAfter, options, activePairs, depth)) {
+                if (!listsValueEqual(listBefore, listAfter, options, activePairs, depth, registry)) {
                     results.add(DiffValueSupport.buildFieldDiff(
-                            path, fieldName, displayName, ChangeType.CHANGED, listBefore, listAfter, mask, dateFormat, options));
+                            path, fieldName, displayName, ChangeType.CHANGED, listBefore, listAfter, masker, dateFormat, options));
                 }
                 return;
             }
             withCycleGuard(before, after, activePairs, () ->
-                    compareCollections(listBefore, listAfter, path, fieldName, displayName, mask, dateFormat, options, results, activePairs, depth));
+                    compareCollections(listBefore, listAfter, path, fieldName, displayName, masker, dateFormat, options, results, activePairs, depth, registry));
             return;
         }
 
         if (before.getClass() != after.getClass()) {
             results.add(DiffValueSupport.buildFieldDiff(
-                    path, fieldName, displayName, ChangeType.CHANGED, before, after, mask, dateFormat, options));
+                    path, fieldName, displayName, ChangeType.CHANGED, before, after, masker, dateFormat, options));
             return;
         }
 
         if (DiffValueSupport.isJdkPackage(before.getClass()) || shouldStopRecursing(depth, options)) {
             if (!DiffValueSupport.valuesEqual(before, after, options.treatNullAsEmpty())) {
                 results.add(DiffValueSupport.buildFieldDiff(
-                        path, fieldName, displayName, ChangeType.CHANGED, before, after, mask, dateFormat, options));
+                        path, fieldName, displayName, ChangeType.CHANGED, before, after, masker, dateFormat, options));
             }
             return;
         }
 
         withCycleGuard(before, after, activePairs, () ->
-                compareObjects(before, after, path, options, results, activePairs, depth));
+                compareObjects(before, after, path, options, results, activePairs, depth, registry));
     }
 
     private void compareObjects(Object before,
@@ -155,7 +190,8 @@ public class DefaultDiffEngine implements DiffEngine {
                                 DiffOptions options,
                                 List<FieldDiff> results,
                                 Deque<Object[]> activePairs,
-                                int depth) {
+                                int depth,
+                                MaskerRegistry registry) {
         DiffClassMetadata metadata = getMetadata(before.getClass());
         for (DiffClassMetadata.PropertyMeta prop : metadata.properties()) {
             String fieldPath = parentPath.isEmpty() ? prop.name() : parentPath + "." + prop.name();
@@ -164,8 +200,9 @@ public class DefaultDiffEngine implements DiffEngine {
             }
             Object beforeVal = prop.read(before);
             Object afterVal = prop.read(after);
+            ValueMasker propMasker = DiffValueSupport.resolveMasker(prop.mask(), prop.maskName(), registry);
             compareValues(beforeVal, afterVal, fieldPath, prop.name(), prop.displayName(),
-                    prop.mask(), prop.dateFormat(), options, results, activePairs, depth + 1);
+                    propMasker, prop.dateFormat(), options, results, activePairs, depth + 1, registry);
         }
     }
 
@@ -175,7 +212,8 @@ public class DefaultDiffEngine implements DiffEngine {
                              DiffOptions options,
                              List<FieldDiff> results,
                              Deque<Object[]> activePairs,
-                             int depth) {
+                             int depth,
+                             MaskerRegistry registry) {
         Set<Object> allKeys = new LinkedHashSet<>();
         allKeys.addAll(before.keySet());
         allKeys.addAll(after.keySet());
@@ -199,15 +237,15 @@ public class DefaultDiffEngine implements DiffEngine {
                 if (options.treatNullAsEmpty() && DiffValueSupport.isEffectivelyEmpty(valAfter)) {
                     continue;
                 }
-                emitSingleOrScalar(valAfter, entryPath, keyName, keyName, ChangeType.ADDED, MaskType.NONE, "", options, results, depth);
+                emitSingleOrScalar(valAfter, entryPath, keyName, keyName, ChangeType.ADDED, MaskType.NONE, "", options, results, depth, registry);
             } else if (!inAfter) {
                 if (options.treatNullAsEmpty() && DiffValueSupport.isEffectivelyEmpty(valBefore)) {
                     continue;
                 }
-                emitSingleOrScalar(valBefore, entryPath, keyName, keyName, ChangeType.REMOVED, MaskType.NONE, "", options, results, depth);
+                emitSingleOrScalar(valBefore, entryPath, keyName, keyName, ChangeType.REMOVED, MaskType.NONE, "", options, results, depth, registry);
             } else {
                 compareValues(valBefore, valAfter, entryPath, keyName, keyName,
-                        MaskType.NONE, "", options, results, activePairs, depth);
+                        MaskType.NONE, "", options, results, activePairs, depth, registry);
             }
         }
     }
@@ -217,23 +255,24 @@ public class DefaultDiffEngine implements DiffEngine {
                                     String path,
                                     String fieldName,
                                     String displayName,
-                                    MaskType mask,
+                                    ValueMasker masker,
                                     String dateFormat,
                                     DiffOptions options,
                                     List<FieldDiff> results,
                                     Deque<Object[]> activePairs,
-                                    int depth) {
+                                    int depth,
+                                    MaskerRegistry registry) {
         if (before.isEmpty() && after.isEmpty()) {
             return;
         }
         if (areAllSimpleValues(before, after)) {
-            compareSimpleCollections(before, after, path, fieldName, displayName, mask, dateFormat, options, results);
+            compareSimpleCollections(before, after, path, fieldName, displayName, masker, dateFormat, options, results);
             return;
         }
 
         DiffClassMetadata.PropertyMeta keyProp = findCommonKeyProperty(before, after);
         if (keyProp != null) {
-            compareKeyedCollections(before, after, keyProp, path, fieldName, displayName, options, results, activePairs, depth + 1);
+            compareKeyedCollections(before, after, keyProp, path, fieldName, displayName, options, results, activePairs, depth + 1, registry);
             return;
         }
 
@@ -243,7 +282,7 @@ public class DefaultDiffEngine implements DiffEngine {
             String elemLabel = displayName + "[" + i + "]";
             Object b = i < before.size() ? before.get(i) : null;
             Object a = i < after.size() ? after.get(i) : null;
-            compareValues(b, a, elemPath, elemPath, elemLabel, mask, dateFormat, options, results, activePairs, depth + 1);
+            compareValues(b, a, elemPath, elemPath, elemLabel, masker, dateFormat, options, results, activePairs, depth + 1, registry);
         }
     }
 
@@ -252,7 +291,7 @@ public class DefaultDiffEngine implements DiffEngine {
                                           String path,
                                           String fieldName,
                                           String displayName,
-                                          MaskType mask,
+                                          ValueMasker masker,
                                           String dateFormat,
                                           DiffOptions options,
                                           List<FieldDiff> results) {
@@ -290,15 +329,13 @@ public class DefaultDiffEngine implements DiffEngine {
 
         if (!added.isEmpty()) {
             results.add(DiffValueSupport.buildFieldDiff(
-                    path, fieldName, displayName, ChangeType.ADDED, null, added, mask, dateFormat, options));
+                    path, fieldName, displayName, ChangeType.ADDED, null, added, masker, dateFormat, options));
         }
         if (!removed.isEmpty()) {
             results.add(DiffValueSupport.buildFieldDiff(
-                    path, fieldName, displayName, ChangeType.REMOVED, removed, null, mask, dateFormat, options));
+                    path, fieldName, displayName, ChangeType.REMOVED, removed, null, masker, dateFormat, options));
         }
     }
-
-    private static final Object EMPTY_SENTINEL = new Object();
 
     private Object normalizeSimpleKey(@Nullable Object item, boolean treatNullAsEmpty) {
         if (treatNullAsEmpty && DiffValueSupport.isEffectivelyEmpty(item)) {
@@ -316,12 +353,15 @@ public class DefaultDiffEngine implements DiffEngine {
                                          DiffOptions options,
                                          List<FieldDiff> results,
                                          Deque<Object[]> activePairs,
-                                         int depth) {
+                                         int depth,
+                                         MaskerRegistry registry) {
         Map<Object, Object> beforeMap = indexByKey(before, keyProp);
         Map<Object, Object> afterMap = indexByKey(after, keyProp);
         if (beforeMap == null || afterMap == null) {
-            List<Object> safeBefore = sanitizeCollectionFallback(before, options, Collections.newSetFromMap(new IdentityHashMap<>()), depth);
-            List<Object> safeAfter = sanitizeCollectionFallback(after, options, Collections.newSetFromMap(new IdentityHashMap<>()), depth);
+            List<Object> safeBefore = sanitizeCollectionFallback(before, options,
+                    Collections.newSetFromMap(new IdentityHashMap<>()), depth, registry);
+            List<Object> safeAfter = sanitizeCollectionFallback(after, options,
+                    Collections.newSetFromMap(new IdentityHashMap<>()), depth, registry);
             results.add(DiffValueSupport.buildFieldDiff(
                     path, fieldName, displayName, ChangeType.CHANGED, safeBefore, safeAfter, MaskType.NONE, "", options));
             return;
@@ -342,11 +382,11 @@ public class DefaultDiffEngine implements DiffEngine {
             Object b = beforeMap.get(key);
             Object a = afterMap.get(key);
             if (b == null) {
-                emitSingleOrScalar(a, elemPath, elemPath, elemLabel, ChangeType.ADDED, MaskType.NONE, "", options, results, depth);
+                emitSingleOrScalar(a, elemPath, elemPath, elemLabel, ChangeType.ADDED, MaskType.NONE, "", options, results, depth, registry);
             } else if (a == null) {
-                emitSingleOrScalar(b, elemPath, elemPath, elemLabel, ChangeType.REMOVED, MaskType.NONE, "", options, results, depth);
+                emitSingleOrScalar(b, elemPath, elemPath, elemLabel, ChangeType.REMOVED, MaskType.NONE, "", options, results, depth, registry);
             } else {
-                compareValues(b, a, elemPath, elemPath, elemLabel, MaskType.NONE, "", options, results, activePairs, depth);
+                compareValues(b, a, elemPath, elemPath, elemLabel, MaskType.NONE, "", options, results, activePairs, depth, registry);
             }
         }
     }
@@ -357,7 +397,8 @@ public class DefaultDiffEngine implements DiffEngine {
                                    DiffOptions options,
                                    List<FieldDiff> results,
                                    Set<Object> visited,
-                                   int depth) {
+                                   int depth,
+                                   MaskerRegistry registry) {
         if (DiffValueSupport.isValueType(value) || isCollectionOrArray(value) || value instanceof Map<?, ?>
                 || DiffValueSupport.isJdkPackage(value.getClass())) {
             if (!options.treatNullAsEmpty() || !DiffValueSupport.isEffectivelyEmpty(value)) {
@@ -390,13 +431,14 @@ public class DefaultDiffEngine implements DiffEngine {
                         && !isCollectionOrArray(propVal)
                         && !(propVal instanceof Map<?, ?>)
                         && !DiffValueSupport.isJdkPackage(propVal.getClass())) {
-                    collectSingleSide(propVal, fieldPath, changeType, options, results, visited, depth + 1);
+                    collectSingleSide(propVal, fieldPath, changeType, options, results, visited, depth + 1, registry);
                 } else {
                     Object before = changeType == ChangeType.REMOVED ? propVal : null;
                     Object after = changeType == ChangeType.ADDED ? propVal : null;
+                    ValueMasker propMasker = DiffValueSupport.resolveMasker(prop.mask(), prop.maskName(), registry);
                     results.add(DiffValueSupport.buildFieldDiff(
                             fieldPath, prop.name(), prop.displayName(), changeType,
-                            before, after, prop.mask(), prop.dateFormat(), options));
+                            before, after, propMasker, prop.dateFormat(), options));
                 }
             }
         } finally {
@@ -409,11 +451,12 @@ public class DefaultDiffEngine implements DiffEngine {
                                     String fieldName,
                                     String displayName,
                                     ChangeType changeType,
-                                    MaskType mask,
+                                    ValueMasker masker,
                                     String dateFormat,
                                     DiffOptions options,
                                     List<FieldDiff> results,
-                                    int depth) {
+                                    int depth,
+                                    MaskerRegistry registry) {
         if (value != null
                 && !shouldStopRecursing(depth, options)
                 && !DiffValueSupport.isValueType(value)
@@ -421,13 +464,13 @@ public class DefaultDiffEngine implements DiffEngine {
                 && !(value instanceof Map<?, ?>)
                 && !DiffValueSupport.isJdkPackage(value.getClass())) {
             collectSingleSide(value, path, changeType, options, results,
-                    Collections.newSetFromMap(new IdentityHashMap<>()), depth);
+                    Collections.newSetFromMap(new IdentityHashMap<>()), depth, registry);
             return;
         }
         Object before = changeType == ChangeType.REMOVED ? value : null;
         Object after = changeType == ChangeType.ADDED ? value : null;
         results.add(DiffValueSupport.buildFieldDiff(
-                path, fieldName, displayName, changeType, before, after, mask, dateFormat, options));
+                path, fieldName, displayName, changeType, before, after, masker, dateFormat, options));
     }
 
     private boolean shouldStopRecursing(int depth, DiffOptions options) {
@@ -495,11 +538,15 @@ public class DefaultDiffEngine implements DiffEngine {
         return true;
     }
 
-    private List<Object> sanitizeCollectionFallback(List<Object> items, DiffOptions options, Set<Object> visited, int depth) {
+    private List<Object> sanitizeCollectionFallback(List<Object> items,
+                                                    DiffOptions options,
+                                                    Set<Object> visited,
+                                                    int depth,
+                                                    MaskerRegistry registry) {
         int limit = Math.min(items.size(), options.maxCollectionSize());
         List<Object> out = new ArrayList<>(limit + 1);
         for (int i = 0; i < limit; i++) {
-            out.add(sanitizeObjectForFallback(items.get(i), options, visited, depth));
+            out.add(sanitizeObjectForFallback(items.get(i), options, visited, depth, registry));
         }
         if (items.size() > limit) {
             out.add("...(" + (items.size() - limit) + " more)");
@@ -508,7 +555,11 @@ public class DefaultDiffEngine implements DiffEngine {
     }
 
     @Nullable
-    private Object sanitizeObjectForFallback(@Nullable Object value, DiffOptions options, Set<Object> visited, int depth) {
+    private Object sanitizeObjectForFallback(@Nullable Object value,
+                                             DiffOptions options,
+                                             Set<Object> visited,
+                                             int depth,
+                                             MaskerRegistry registry) {
         if (value == null || DiffValueSupport.isValueType(value) || DiffValueSupport.isJdkPackage(value.getClass())) {
             return DiffValueSupport.sanitize(value, MaskType.NONE, options);
         }
@@ -517,7 +568,7 @@ public class DefaultDiffEngine implements DiffEngine {
         }
         try {
             if (isCollectionOrArray(value)) {
-                return sanitizeCollectionFallback(DiffValueSupport.toList(value), options, visited, depth + 1);
+                return sanitizeCollectionFallback(DiffValueSupport.toList(value), options, visited, depth + 1, registry);
             }
             if (value instanceof Map<?, ?> map) {
                 Map<Object, Object> clean = new LinkedHashMap<>();
@@ -526,7 +577,7 @@ public class DefaultDiffEngine implements DiffEngine {
                     if (count++ >= options.maxCollectionSize()) {
                         break;
                     }
-                    clean.put(entry.getKey(), sanitizeObjectForFallback(entry.getValue(), options, visited, depth + 1));
+                    clean.put(entry.getKey(), sanitizeObjectForFallback(entry.getValue(), options, visited, depth + 1, registry));
                 }
                 return clean;
             }
@@ -537,10 +588,11 @@ public class DefaultDiffEngine implements DiffEngine {
                     continue;
                 }
                 Object propVal = prop.read(value);
-                if (prop.mask() != null && prop.mask() != MaskType.NONE) {
-                    fields.put(prop.name(), DiffValueSupport.sanitize(propVal, prop.mask(), options));
+                ValueMasker propMasker = DiffValueSupport.resolveMasker(prop.mask(), prop.maskName(), registry);
+                if (propMasker != MaskType.NONE) {
+                    fields.put(prop.name(), DiffValueSupport.sanitize(propVal, propMasker, options));
                 } else {
-                    fields.put(prop.name(), sanitizeObjectForFallback(propVal, options, visited, depth + 1));
+                    fields.put(prop.name(), sanitizeObjectForFallback(propVal, options, visited, depth + 1, registry));
                 }
             }
             return fields;
@@ -549,7 +601,12 @@ public class DefaultDiffEngine implements DiffEngine {
         }
     }
 
-    private boolean listsValueEqual(List<Object> a, List<Object> b, DiffOptions options, Deque<Object[]> activePairs, int depth) {
+    private boolean listsValueEqual(List<Object> a,
+                                    List<Object> b,
+                                    DiffOptions options,
+                                    Deque<Object[]> activePairs,
+                                    int depth,
+                                    MaskerRegistry registry) {
         if (a.size() != b.size()) {
             return false;
         }
@@ -578,7 +635,7 @@ public class DefaultDiffEngine implements DiffEngine {
                         .maxCollectionSize(options.maxCollectionSize())
                         .build();
                 withCycleGuard(va, vb, activePairs, () ->
-                        compareObjects(va, vb, "", structuralOptions, nested, activePairs, depth));
+                        compareObjects(va, vb, "", structuralOptions, nested, activePairs, depth, registry));
                 if (!nested.isEmpty()) {
                     return false;
                 }

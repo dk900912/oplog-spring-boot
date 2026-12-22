@@ -1,6 +1,4 @@
-package io.github.dk900912.oplog.annotation;
-
-import io.github.dk900912.oplog.support.diff.MaskType;
+package io.github.dk900912.oplog.diff;
 
 import java.lang.annotation.Documented;
 import java.lang.annotation.ElementType;
@@ -35,9 +33,15 @@ public @interface DiffField {
     boolean ignore() default false;
 
     /**
-     * Masking strategy applied to sensitive values in diff output.
+     * Built-in masking strategy applied to sensitive values in diff output.
      */
     MaskType mask() default MaskType.NONE;
+
+    /**
+     * Named masking strategy resolved via {@link MaskerRegistry}. Takes precedence over {@link #mask()}
+     * when non-blank. If the configured name is not found in the registry, falls back to {@link #mask()}.
+     */
+    String maskName() default "";
 
     /**
      * Optional {@link java.time.format.DateTimeFormatter} / {@link java.text.SimpleDateFormat} pattern

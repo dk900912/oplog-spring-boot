@@ -1,4 +1,4 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
 import org.jspecify.annotations.Nullable;
 

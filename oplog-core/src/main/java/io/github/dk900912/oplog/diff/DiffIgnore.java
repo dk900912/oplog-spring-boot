@@ -1,4 +1,4 @@
-package io.github.dk900912.oplog.annotation;
+package io.github.dk900912.oplog.diff;
 
 import java.lang.annotation.Documented;
 import java.lang.annotation.ElementType;

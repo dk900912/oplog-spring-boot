@@ -1,8 +1,8 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.jspecify.annotations.Nullable;
 
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
@@ -126,8 +126,28 @@ final class DiffValueSupport {
         return list;
     }
 
+    /**
+     * Resolves the effective {@link ValueMasker} for a field. A non-blank {@code maskName} takes
+     * precedence over {@code mask}; if {@code maskName} is not registered, logs a warning and
+     * falls back to {@code mask} (or {@link MaskType#NONE} if {@code mask} is {@code null}).
+     */
+    static ValueMasker resolveMasker(@Nullable MaskType mask,
+                                     @Nullable String maskName,
+                                     @Nullable MaskerRegistry registry) {
+        MaskType fallback = mask == null ? MaskType.NONE : mask;
+        if (maskName != null && !maskName.isBlank()) {
+            MaskerRegistry effectiveRegistry = registry == null ? MaskerRegistry.defaults() : registry;
+            ValueMasker resolved = effectiveRegistry.resolve(maskName);
+            if (resolved != null) {
+                return resolved;
+            }
+            logger.warn("Unknown masker name '{}' configured on @DiffField; falling back to {}", maskName, fallback);
+        }
+        return fallback;
+    }
+
     @Nullable
-    static Object sanitize(@Nullable Object value, MaskType mask, DiffOptions options) {
+    static Object sanitize(@Nullable Object value, @Nullable ValueMasker masker, DiffOptions options) {
         if (value == null) {
             return null;
         }
@@ -139,19 +159,19 @@ final class DiffValueSupport {
                     result.add("...(" + (col.size() - options.maxCollectionSize()) + " more)");
                     break;
                 }
-                result.add(sanitizeScalar(elem, mask, options));
+                result.add(sanitizeScalar(elem, masker, options));
             }
             return result;
         }
-        return sanitizeScalar(value, mask, options);
+        return sanitizeScalar(value, masker, options);
     }
 
     @Nullable
-    private static Object sanitizeScalar(@Nullable Object value, MaskType mask, DiffOptions options) {
+    private static Object sanitizeScalar(@Nullable Object value, @Nullable ValueMasker masker, DiffOptions options) {
         if (value == null) {
             return null;
         }
-        Object masked = mask == null ? value : mask.mask(value);
+        Object masked = masker == null ? value : masker.mask(value);
         if (masked instanceof String s && s.length() > options.maxStringLength()) {
             return s.substring(0, options.maxStringLength()) + "...";
         }
@@ -186,15 +206,16 @@ final class DiffValueSupport {
                                     ChangeType changeType,
                                     @Nullable Object before,
                                     @Nullable Object after,
-                                    MaskType mask,
+                                    @Nullable ValueMasker masker,
                                     String dateFormat,
                                     DiffOptions options) {
-        Object sanitizedBefore = sanitize(before, mask, options);
-        Object sanitizedAfter = sanitize(after, mask, options);
-        String beforeText = (mask != null && mask != MaskType.NONE)
+        Object sanitizedBefore = sanitize(before, masker, options);
+        Object sanitizedAfter = sanitize(after, masker, options);
+        boolean isMasked = masker != null && masker != MaskType.NONE;
+        String beforeText = isMasked
                 ? (sanitizedBefore == null ? null : String.valueOf(sanitizedBefore))
                 : formatDateIfNeeded(before, dateFormat);
-        String afterText = (mask != null && mask != MaskType.NONE)
+        String afterText = isMasked
                 ? (sanitizedAfter == null ? null : String.valueOf(sanitizedAfter))
                 : formatDateIfNeeded(after, dateFormat);
         return new FieldDiff(path, fieldName, displayName, changeType, sanitizedBefore, sanitizedAfter, beforeText, afterText);

@@ -1,8 +1,5 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
-import io.github.dk900912.oplog.annotation.DiffField;
-import io.github.dk900912.oplog.annotation.DiffIgnore;
-import io.github.dk900912.oplog.annotation.DiffKey;
 import org.jspecify.annotations.Nullable;
 
 import java.lang.annotation.Annotation;
@@ -70,10 +67,11 @@ final class DiffClassMetadata {
             String displayName = (diffField != null && !diffField.name().isEmpty()) ? diffField.name() : name;
             int order = diffField == null ? Integer.MAX_VALUE : diffField.order();
             MaskType mask = diffField == null ? MaskType.NONE : diffField.mask();
+            String maskName = diffField == null ? "" : diffField.maskName();
             String dateFormat = diffField == null ? "" : diffField.dateFormat();
 
             result.add(new PropertyMeta(
-                    name, displayName, order, i, ignored, isKey, mask, dateFormat, accessor, null));
+                    name, displayName, order, i, ignored, isKey, mask, maskName, dateFormat, accessor, null));
         }
         return result;
     }
@@ -107,10 +105,11 @@ final class DiffClassMetadata {
                 String displayName = (diffField != null && !diffField.name().isEmpty()) ? diffField.name() : name;
                 int order = diffField == null ? Integer.MAX_VALUE : diffField.order();
                 MaskType mask = diffField == null ? MaskType.NONE : diffField.mask();
+                String maskName = diffField == null ? "" : diffField.maskName();
                 String dateFormat = diffField == null ? "" : diffField.dateFormat();
 
                 byName.put(name, new PropertyMeta(
-                        name, displayName, order, index++, ignored, isKey, mask, dateFormat, getter, field));
+                        name, displayName, order, index++, ignored, isKey, mask, maskName, dateFormat, getter, field));
             }
         }
         return new ArrayList<>(byName.values());
@@ -181,6 +180,7 @@ final class DiffClassMetadata {
             boolean ignored,
             boolean isKey,
             MaskType mask,
+            String maskName,
             String dateFormat,
             @Nullable Method getter,
             @Nullable Field field

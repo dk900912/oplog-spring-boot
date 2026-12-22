@@ -1,4 +1,4 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
 /**
  * Type of change detected for a field, map entry, or collection element.

@@ -1,4 +1,4 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
 import org.jspecify.annotations.Nullable;
 
@@ -7,10 +7,11 @@ import org.jspecify.annotations.Nullable;
  *
  * @author dukui
  */
-public enum MaskType {
+public enum MaskType implements ValueMasker {
 
     NONE {
         @Override
+        @Nullable
         public Object mask(@Nullable Object value) {
             return value;
         }
@@ -18,6 +19,7 @@ public enum MaskType {
 
     PASSWORD {
         @Override
+        @Nullable
         public Object mask(@Nullable Object value) {
             return value == null ? null : "***";
         }
@@ -25,6 +27,7 @@ public enum MaskType {
 
     PHONE {
         @Override
+        @Nullable
         public Object mask(@Nullable Object value) {
             if (value == null) {
                 return null;
@@ -39,6 +42,7 @@ public enum MaskType {
 
     ID_CARD {
         @Override
+        @Nullable
         public Object mask(@Nullable Object value) {
             if (value == null) {
                 return null;
@@ -53,6 +57,7 @@ public enum MaskType {
 
     EMAIL {
         @Override
+        @Nullable
         public Object mask(@Nullable Object value) {
             if (value == null) {
                 return null;
@@ -73,6 +78,7 @@ public enum MaskType {
 
     BANK_CARD {
         @Override
+        @Nullable
         public Object mask(@Nullable Object value) {
             if (value == null) {
                 return null;
@@ -85,6 +91,7 @@ public enum MaskType {
         }
     };
 
+    @Override
     @Nullable
     public abstract Object mask(@Nullable Object value);
 

@@ -1,7 +1,5 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
-import io.github.dk900912.oplog.annotation.DiffField;
-import io.github.dk900912.oplog.annotation.DiffKey;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -21,6 +19,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DefaultDiffEngineEdgeCasesTest {
 
@@ -137,6 +136,88 @@ class DefaultDiffEngineEdgeCasesTest {
             assertThat(d.changeType()).isEqualTo(ChangeType.ADDED);
             assertThat(d.after()).isEqualTo("***");
         });
+    }
+
+    @Test
+    void shouldApplyCustomNamedMaskerWithPrecedenceAndFallback() {
+        MaskerRegistry registry = MaskerRegistry.defaults()
+                .register("api_token", v -> {
+                    if (v == null) {
+                        return null;
+                    }
+                    String s = String.valueOf(v);
+                    return s.substring(0, 4) + "***";
+                });
+        DefaultDiffEngine customEngine = new DefaultDiffEngine(registry);
+
+        CustomMaskHolder before = new CustomMaskHolder(
+                "tok_oldsecret", "13800138000", "fallback_old", "plain_old", List.of("tok_a111"));
+        CustomMaskHolder after = new CustomMaskHolder(
+                "tok_newsecret", "13912345678", "fallback_new", "plain_new", List.of("tok_a111", "tok_b222"));
+
+        List<FieldDiff> diffs = customEngine.diff(before, after);
+        assertThat(diffs).anySatisfy(d -> {
+            assertThat(d.path()).isEqualTo("token");
+            assertThat(d.before()).isEqualTo("tok_***");
+            assertThat(d.after()).isEqualTo("tok_***");
+            assertThat(d.beforeText()).isEqualTo("tok_***");
+            assertThat(d.afterText()).isEqualTo("tok_***");
+        });
+        assertThat(diffs).anySatisfy(d -> {
+            assertThat(d.path()).isEqualTo("overridePhone");
+            assertThat(d.before()).isEqualTo("1380***");
+            assertThat(d.after()).isEqualTo("1391***");
+        });
+        assertThat(diffs).anySatisfy(d -> {
+            assertThat(d.path()).isEqualTo("unknownWithMask");
+            assertThat(d.before()).isEqualTo("***");
+            assertThat(d.after()).isEqualTo("***");
+        });
+        assertThat(diffs).anySatisfy(d -> {
+            assertThat(d.path()).isEqualTo("unknownWithoutMask");
+            assertThat(d.before()).isEqualTo("plain_old");
+            assertThat(d.after()).isEqualTo("plain_new");
+        });
+        assertThat(diffs).anySatisfy(d -> {
+            assertThat(d.path()).isEqualTo("tokens");
+            assertThat(d.changeType()).isEqualTo(ChangeType.ADDED);
+            assertThat(d.after()).isEqualTo(List.of("tok_***"));
+        });
+
+        // Single-side diff also resolves custom maskName
+        List<FieldDiff> created = customEngine.diff(null, after);
+        assertThat(created).anySatisfy(d -> {
+            assertThat(d.path()).isEqualTo("token");
+            assertThat(d.after()).isEqualTo("tok_***");
+        });
+
+        // Keyed collection fallback sanitizes named maskers as well
+        KeyedSecretHolder dupBefore = new KeyedSecretHolder(List.of(
+                new KeyedSecretItem(1L, "tok_1111"), new KeyedSecretItem(1L, "tok_2222")));
+        KeyedSecretHolder dupAfter = new KeyedSecretHolder(List.of(new KeyedSecretItem(1L, "tok_3333")));
+        List<FieldDiff> fallbackDiffs = customEngine.diff(dupBefore, dupAfter);
+        assertThat(fallbackDiffs).hasSize(1);
+        assertThat(String.valueOf(fallbackDiffs.get(0).before())).doesNotContain("1111", "2222").contains("tok_***");
+        assertThat(String.valueOf(fallbackDiffs.get(0).after())).doesNotContain("3333").contains("tok_***");
+    }
+
+    @Test
+    void shouldRejectNullMaskerRegistryAndSupportReplacement() {
+        assertThatThrownBy(() -> new DefaultDiffEngine(null))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> engine.setMaskerRegistry(null))
+                .isInstanceOf(NullPointerException.class);
+
+        DefaultDiffEngine replaceable = new DefaultDiffEngine();
+        MaskerRegistry updated = MaskerRegistry.defaults().register("API_TOKEN", v -> "REDACTED");
+        replaceable.setMaskerRegistry(updated);
+
+        CustomMaskHolder before = new CustomMaskHolder("secret1", null, null, null, null);
+        CustomMaskHolder after = new CustomMaskHolder("secret2", null, null, null, null);
+        List<FieldDiff> diffs = replaceable.diff(before, after);
+        assertThat(diffs).hasSize(1);
+        assertThat(diffs.get(0).before()).isEqualTo("REDACTED");
+        assertThat(diffs.get(0).after()).isEqualTo("REDACTED");
     }
 
     @Test
@@ -473,6 +554,42 @@ class DefaultDiffEngineEdgeCasesTest {
     }
 
     record NestedSecretHolder(String label, SecretBox secretBox) {}
+
+    static class CustomMaskHolder {
+        @DiffField(maskName = "  API_TOKEN ")
+        final String token;
+        @DiffField(mask = MaskType.PHONE, maskName = "api_token")
+        final String overridePhone;
+        @DiffField(mask = MaskType.PASSWORD, maskName = "DOES_NOT_EXIST")
+        final String unknownWithMask;
+        @DiffField(maskName = "DOES_NOT_EXIST")
+        final String unknownWithoutMask;
+        @DiffField(maskName = "API_TOKEN")
+        final List<String> tokens;
+
+        CustomMaskHolder(String token, String overridePhone, String unknownWithMask,
+                         String unknownWithoutMask, List<String> tokens) {
+            this.token = token;
+            this.overridePhone = overridePhone;
+            this.unknownWithMask = unknownWithMask;
+            this.unknownWithoutMask = unknownWithoutMask;
+            this.tokens = tokens;
+        }
+    }
+
+    static class KeyedSecretItem {
+        @DiffKey
+        final Long id;
+        @DiffField(maskName = "API_TOKEN")
+        final String token;
+
+        KeyedSecretItem(Long id, String token) {
+            this.id = id;
+            this.token = token;
+        }
+    }
+
+    record KeyedSecretHolder(List<KeyedSecretItem> items) {}
 
     static class PriceItem {
         @DiffKey

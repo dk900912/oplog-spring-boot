@@ -1,4 +1,4 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
 import org.jspecify.annotations.Nullable;
 
@@ -21,10 +21,12 @@ public record FieldDiff(
         return (displayName == null || displayName.isEmpty()) ? fieldName : displayName;
     }
 
+    @Nullable
     public String effectiveBeforeText() {
         return beforeText != null ? beforeText : (before == null ? null : String.valueOf(before));
     }
 
+    @Nullable
     public String effectiveAfterText() {
         return afterText != null ? afterText : (after == null ? null : String.valueOf(after));
     }

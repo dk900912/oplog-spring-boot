@@ -1,8 +1,9 @@
-package io.github.dk900912.oplog.support.diff;
+package io.github.dk900912.oplog.diff;
 
 import org.jspecify.annotations.Nullable;
 
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -46,7 +47,7 @@ public final class DiffSpec {
         if (fields == null || fields.isEmpty()) {
             return Collections.emptySet();
         }
-        java.util.LinkedHashSet<String> clean = new java.util.LinkedHashSet<>();
+        LinkedHashSet<String> clean = new LinkedHashSet<>();
         for (String field : fields) {
             if (field != null && !field.isEmpty()) {
                 clean.add(field);
