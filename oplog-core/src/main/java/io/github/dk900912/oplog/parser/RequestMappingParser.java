@@ -24,10 +24,11 @@ import static io.github.dk900912.oplog.constant.Constants.REQUEST_MAPPING_DELIMI
 
 /**
  * Parsing {@link RequestMapping} annotation metadata with instance-level positive and negative caching.
+ * Implements {@link EndpointResolver} as the default Spring Web endpoint resolution strategy.
  *
  * @author dukui
  */
-public class RequestMappingParser implements Parser<Method> {
+public class RequestMappingParser implements Parser<Method>, EndpointResolver {
 
     private static final Logger logger = LoggerFactory.getLogger(RequestMappingParser.class);
 
@@ -40,6 +41,12 @@ public class RequestMappingParser implements Parser<Method> {
     @Nullable
     public String parse(Method target) {
         return parse(target, target.getDeclaringClass());
+    }
+
+    @Override
+    @Nullable
+    public String resolve(Method method, @Nullable Class<?> targetClass) {
+        return parse(method, targetClass);
     }
 
     @Nullable

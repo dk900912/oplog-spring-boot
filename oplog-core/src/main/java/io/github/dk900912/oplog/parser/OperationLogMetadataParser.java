@@ -49,6 +49,7 @@ public class OperationLogMetadataParser implements Parser<Method> {
                 : Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList(annotation.ignoreFields())));
         return Optional.of(new OperationLogMetadata(
                 annotation.bizCategory(),
+                annotation.bizCategoryCode(),
                 annotation.bizTarget(),
                 annotation.bizNo(),
                 annotation.before(),

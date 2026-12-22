@@ -49,7 +49,9 @@ public enum BizCategory {
 
     AUTHENTICATE("认证"),
 
-    AUTHORIZE("授权");
+    AUTHORIZE("授权"),
+
+    CUSTOM("自定义");
 
     /**
      * Detailed description of the enumeration instance.

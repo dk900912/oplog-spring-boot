@@ -19,7 +19,20 @@ import java.lang.annotation.Target;
 @Documented
 public @interface OperationLog {
 
-    BizCategory bizCategory();
+    /**
+     * Standard business operation category for this invocation.
+     * Defaults to {@link BizCategory#CUSTOM} when using {@link #bizCategoryCode()}.
+     */
+    BizCategory bizCategory() default BizCategory.CUSTOM;
+
+    /**
+     * Custom domain operation category code (for example, {@code "APPROVE"}, {@code "DEPLOY"},
+     * or {@code "ROLLBACK"}).
+     * <p>
+     * When non-blank, it overrides {@link BizCategory#name()} in
+     * {@code LogRecord.operationCategoryCode}.
+     */
+    String bizCategoryCode() default "";
 
     String bizTarget();
 

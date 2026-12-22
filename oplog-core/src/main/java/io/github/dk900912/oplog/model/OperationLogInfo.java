@@ -1,6 +1,6 @@
 package io.github.dk900912.oplog.model;
 
-import io.github.dk900912.oplog.support.diff.DiffSpec;
+import io.github.dk900912.oplog.diff.DiffSpec;
 import org.jspecify.annotations.Nullable;
 
 import java.util.StringJoiner;
@@ -14,6 +14,8 @@ import java.util.StringJoiner;
 public class OperationLogInfo {
 
     private BizCategory bizCategory;
+
+    private @Nullable String bizCategoryCode;
 
     private String bizTarget;
 
@@ -30,7 +32,7 @@ public class OperationLogInfo {
                             @Nullable String bizNo,
                             @Nullable String bizNoExpr,
                             @Nullable DiffSpec diffSpec) {
-        this(bizCategory, bizTarget, null, bizNo, bizNoExpr, diffSpec);
+        this(bizCategory, null, bizTarget, null, bizNo, bizNoExpr, diffSpec);
     }
 
     public OperationLogInfo(BizCategory bizCategory,
@@ -39,7 +41,18 @@ public class OperationLogInfo {
                             @Nullable String bizNo,
                             @Nullable String bizNoExpr,
                             @Nullable DiffSpec diffSpec) {
+        this(bizCategory, null, bizTarget, bizTargetExpr, bizNo, bizNoExpr, diffSpec);
+    }
+
+    public OperationLogInfo(BizCategory bizCategory,
+                            @Nullable String bizCategoryCode,
+                            @Nullable String bizTarget,
+                            @Nullable String bizTargetExpr,
+                            @Nullable String bizNo,
+                            @Nullable String bizNoExpr,
+                            @Nullable DiffSpec diffSpec) {
         this.bizCategory = bizCategory;
+        this.bizCategoryCode = bizCategoryCode;
         this.bizTarget = bizTarget;
         this.bizTargetExpr = bizTargetExpr;
         this.bizNo = bizNo;
@@ -53,6 +66,14 @@ public class OperationLogInfo {
 
     public void setBizCategory(BizCategory bizCategory) {
         this.bizCategory = bizCategory;
+    }
+
+    public @Nullable String getBizCategoryCode() {
+        return bizCategoryCode;
+    }
+
+    public void setBizCategoryCode(@Nullable String bizCategoryCode) {
+        this.bizCategoryCode = bizCategoryCode;
     }
 
     public String getBizTarget() {
@@ -97,8 +118,12 @@ public class OperationLogInfo {
 
     @Override
     public String toString() {
-        return new StringJoiner(", ", "{", "}")
-                .add("bizCategory=" + bizCategory)
+        StringJoiner joiner = new StringJoiner(", ", "{", "}")
+                .add("bizCategory=" + bizCategory);
+        if (bizCategoryCode != null && !bizCategoryCode.isBlank()) {
+            joiner.add("bizCategoryCode=" + bizCategoryCode);
+        }
+        return joiner
                 .add("bizTarget=" + bizTarget)
                 .add("bizNo=" + bizNo)
                 .add("diffSpec=" + diffSpec)

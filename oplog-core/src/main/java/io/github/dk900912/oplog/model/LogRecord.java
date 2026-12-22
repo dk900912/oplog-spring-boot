@@ -1,6 +1,6 @@
 package io.github.dk900912.oplog.model;
 
-import io.github.dk900912.oplog.support.diff.FieldDiff;
+import io.github.dk900912.oplog.diff.FieldDiff;
 import org.jspecify.annotations.Nullable;
 
 import java.time.LocalDateTime;
@@ -39,6 +39,8 @@ public class LogRecord {
     private String operationTarget;
 
     private BizCategory operationCategory;
+
+    private @Nullable String operationCategoryCode;
 
     private String bizNo;
 
@@ -123,6 +125,27 @@ public class LogRecord {
     public LogRecord setOperationCategory(BizCategory operationCategory) {
         this.operationCategory = operationCategory;
         return this;
+    }
+
+    public @Nullable String getOperationCategoryCode() {
+        return operationCategoryCode;
+    }
+
+    public LogRecord setOperationCategoryCode(@Nullable String operationCategoryCode) {
+        this.operationCategoryCode = operationCategoryCode;
+        return this;
+    }
+
+    /**
+     * Return the effective category code for this record: {@link #operationCategoryCode}
+     * when non-blank, otherwise {@link BizCategory#name()} if {@link #operationCategory}
+     * is present, or {@code null}.
+     */
+    public @Nullable String effectiveCategoryCode() {
+        if (operationCategoryCode != null && !operationCategoryCode.isBlank()) {
+            return operationCategoryCode;
+        }
+        return operationCategory == null ? null : operationCategory.name();
     }
 
     public String getBizNo() {
@@ -242,6 +265,7 @@ public class LogRecord {
                 .add("operationTarget='" + operationTarget + "'")
                 .add("requestMapping='" + requestMapping + "'")
                 .add("operationCategory='" + operationCategory + "'")
+                .add("operationCategoryCode='" + operationCategoryCode + "'")
                 .add("bizNo='" + bizNo + "'")
                 .add("operationResult='" + operationResult + "'")
                 .add("operationTime='" + operationTime + "'")
@@ -272,6 +296,8 @@ public class LogRecord {
         private String operationTarget;
 
         private BizCategory operationCategory;
+
+        private @Nullable String operationCategoryCode;
 
         private String bizNo;
 
@@ -329,6 +355,11 @@ public class LogRecord {
 
         public LogRecordBuilder withOperationCategory(BizCategory operationCategory) {
             this.operationCategory = operationCategory;
+            return this;
+        }
+
+        public LogRecordBuilder withOperationCategoryCode(@Nullable String operationCategoryCode) {
+            this.operationCategoryCode = operationCategoryCode;
             return this;
         }
 
@@ -402,6 +433,7 @@ public class LogRecord {
                     .setOperatorName(operatorName)
                     .setOperatorIp(operatorIp)
                     .setOperationCategory(operationCategory)
+                    .setOperationCategoryCode(operationCategoryCode)
                     .setBizNo(bizNo)
                     .setOperationTarget(operationTarget)
                     .setRequestMapping(requestMapping)
