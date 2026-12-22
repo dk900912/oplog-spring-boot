@@ -1,6 +1,7 @@
 package io.github.dk900912.oplog.support;
 
 import io.github.dk900912.oplog.context.OperationLogContext;
+import io.github.dk900912.oplog.context.OperationLogContextStrategy;
 import io.github.dk900912.oplog.context.OperationLogContextSupport;
 import io.github.dk900912.oplog.context.OperationLogSynchronizationManager;
 import io.github.dk900912.oplog.model.BizCategory;
@@ -13,6 +14,7 @@ import io.github.dk900912.oplog.model.SpelEvaluationTarget;
 import io.github.dk900912.oplog.parser.OperationLogSpelParser;
 import io.github.dk900912.oplog.parser.OperationLogMetadataParser;
 import io.github.dk900912.oplog.parser.RequestMappingParser;
+import io.github.dk900912.oplog.service.LogRecordCustomizer;
 import io.github.dk900912.oplog.service.LogRecordPersistenceService;
 import io.github.dk900912.oplog.service.OperationResultAnalyzerService;
 import io.github.dk900912.oplog.service.OperatorService;
@@ -36,6 +38,7 @@ import org.springframework.util.ClassUtils;
 import org.springframework.util.StopWatch;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
@@ -73,11 +76,25 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     private boolean diffOnFailure = false;
 
-    private final OperationLogSpelParser spExprParser;
+    private OperationLogSpelParser spExprParser;
 
-    private final RequestMappingParser requestMappingParser;
+    private RequestMappingParser requestMappingParser;
 
-    private final OperationLogMetadataParser annotationParser;
+    private OperationLogMetadataParser annotationParser;
+
+    private volatile @Nullable OperationLogContextStrategy contextStrategy;
+
+    private final Object logRecordCustomizersMonitor = new Object();
+
+    private volatile List<LogRecordCustomizer> logRecordCustomizers = Collections.emptyList();
+
+    private final Object callbackHandlersMonitor = new Object();
+
+    private final List<OperationLogCallbackHandler> customCallbackHandlers = new ArrayList<>();
+
+    private final List<OperationLogCallbackHandler> defaultCallbackHandlers;
+
+    private volatile List<OperationLogCallbackHandler> callbackHandlers;
 
     private final String tenant;
 
@@ -86,6 +103,11 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         this.requestMappingParser = new RequestMappingParser();
         this.annotationParser = new OperationLogMetadataParser();
         this.tenant = tenant;
+        this.defaultCallbackHandlers = List.of(
+                new MethodInvocationCallbackHandler(),
+                new SimpleCallbackHandler()
+        );
+        this.callbackHandlers = this.defaultCallbackHandlers;
     }
 
     @Override
@@ -121,6 +143,127 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         this.diffOnFailure = diffOnFailure;
     }
 
+    /**
+     * Replace the registered {@link LogRecordCustomizer} chain invoked before persistence.
+     * Passing {@code null} or an empty list clears all customizers.
+     *
+     * @param customizers the customizers to register in execution order
+     */
+    public void setLogRecordCustomizers(List<LogRecordCustomizer> customizers) {
+        synchronized (this.logRecordCustomizersMonitor) {
+            if (customizers == null || customizers.isEmpty()) {
+                this.logRecordCustomizers = Collections.emptyList();
+                return;
+            }
+            List<LogRecordCustomizer> copy = new ArrayList<>(customizers.size());
+            for (LogRecordCustomizer customizer : customizers) {
+                if (customizer != null) {
+                    copy.add(customizer);
+                }
+            }
+            this.logRecordCustomizers = Collections.unmodifiableList(copy);
+        }
+    }
+
+    /**
+     * Append a single {@link LogRecordCustomizer} to the end of the customization chain.
+     *
+     * @param customizer the customizer to add (must not be {@code null})
+     */
+    public void addLogRecordCustomizer(LogRecordCustomizer customizer) {
+        Objects.requireNonNull(customizer, "customizer must not be null");
+        synchronized (this.logRecordCustomizersMonitor) {
+            List<LogRecordCustomizer> copy = new ArrayList<>(this.logRecordCustomizers.size() + 1);
+            copy.addAll(this.logRecordCustomizers);
+            copy.add(customizer);
+            this.logRecordCustomizers = Collections.unmodifiableList(copy);
+        }
+    }
+
+    /**
+     * Replace custom {@link OperationLogCallbackHandler} instances, prepended before the
+     * built-in handlers so custom handlers can extend or override default resolution.
+     * Passing {@code null} or an empty list restores only the built-in handlers.
+     *
+     * @param handlers the custom callback handlers in evaluation order
+     */
+    public void setCallbackHandlers(List<OperationLogCallbackHandler> handlers) {
+        synchronized (this.callbackHandlersMonitor) {
+            this.customCallbackHandlers.clear();
+            if (handlers != null) {
+                for (OperationLogCallbackHandler handler : handlers) {
+                    if (handler != null) {
+                        this.customCallbackHandlers.add(handler);
+                    }
+                }
+            }
+            rebuildCallbackHandlers();
+        }
+    }
+
+    /**
+     * Register a custom {@link OperationLogCallbackHandler}, evaluated before the built-in
+     * handlers while preserving insertion order among custom handlers.
+     *
+     * @param handler the callback handler to add (must not be {@code null})
+     */
+    public void addCallbackHandler(OperationLogCallbackHandler handler) {
+        Objects.requireNonNull(handler, "handler must not be null");
+        synchronized (this.callbackHandlersMonitor) {
+            this.customCallbackHandlers.add(handler);
+            rebuildCallbackHandlers();
+        }
+    }
+
+    /**
+     * Set a custom {@link OperationLogContextStrategy} used to bind and clear execution
+     * contexts instead of the static {@link OperationLogSynchronizationManager}.
+     *
+     * @param contextStrategy the strategy to use, or {@code null} to fall back to the default manager
+     */
+    public void setContextStrategy(@Nullable OperationLogContextStrategy contextStrategy) {
+        this.contextStrategy = contextStrategy;
+    }
+
+    /**
+     * Set the {@link OperationLogSpelParser} used for metadata and snapshot expression evaluation.
+     *
+     * @param spelParser the SpEL parser to use (must not be {@code null})
+     */
+    public void setSpelParser(OperationLogSpelParser spelParser) {
+        this.spExprParser = Objects.requireNonNull(spelParser, "spelParser must not be null");
+    }
+
+    /**
+     * Set the {@link RequestMappingParser} used to extract HTTP mapping metadata from intercepted methods.
+     *
+     * @param requestMappingParser the request mapping parser to use (must not be {@code null})
+     */
+    public void setRequestMappingParser(RequestMappingParser requestMappingParser) {
+        this.requestMappingParser = Objects.requireNonNull(requestMappingParser, "requestMappingParser must not be null");
+    }
+
+    /**
+     * Set the {@link OperationLogMetadataParser} used to resolve {@code @OperationLog} metadata.
+     *
+     * @param metadataParser the metadata parser to use (must not be {@code null})
+     */
+    public void setMetadataParser(OperationLogMetadataParser metadataParser) {
+        this.annotationParser = Objects.requireNonNull(metadataParser, "metadataParser must not be null");
+    }
+
+    private void rebuildCallbackHandlers() {
+        if (this.customCallbackHandlers.isEmpty()) {
+            this.callbackHandlers = this.defaultCallbackHandlers;
+            return;
+        }
+        List<OperationLogCallbackHandler> combined =
+                new ArrayList<>(this.customCallbackHandlers.size() + this.defaultCallbackHandlers.size());
+        combined.addAll(this.customCallbackHandlers);
+        combined.addAll(this.defaultCallbackHandlers);
+        this.callbackHandlers = Collections.unmodifiableList(combined);
+    }
+
     @Override
     public final <T, E extends Throwable> T execute(OperationLogCallback<T, E> operationLogCallback) throws E {
         Assert.notNull(operationLogCallback, "Callback instance must not be null");
@@ -129,13 +272,18 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     @SuppressWarnings("unchecked")
     protected <T, E extends Throwable> T doExecute(OperationLogCallback<T, E> operationLogCallback) throws E {
-        OperationLogContext context = bind();
+        OperationLogContextStrategy strategy = this.contextStrategy;
+        OperationLogContext context = bind(strategy);
         E targetThrowable = null;
         T result = null;
         StopWatch stopWatch = new StopWatch();
         boolean preProcessCompleted = false;
+        OperationLogCallbackHandler handler = null;
+        MethodInvocation invocation = null;
         try {
-            preProcessBeforeTargetExecution(operationLogCallback, context);
+            handler = resolveCallbackHandler(operationLogCallback);
+            invocation = handler.resolveInvocation(operationLogCallback);
+            preProcessBeforeTargetExecution(handler, operationLogCallback, context);
             preProcessCompleted = true;
 
             stopWatch.start();
@@ -147,11 +295,12 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
                 stopWatch.stop();
             }
         } finally {
-            unBind();
+            unBind(strategy);
         }
 
         if (preProcessCompleted) {
-            postProcessSafely(new MethodInvocationResult(operationLogCallback, result, targetThrowable, stopWatch), context);
+            postProcessSafely(handler, operationLogCallback,
+                    new MethodInvocationResult(invocation, result, targetThrowable, stopWatch), context);
         }
 
         if (targetThrowable != null) {
@@ -160,74 +309,58 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         return result;
     }
 
-    private OperationLogContext bind() {
-        OperationLogContext parent = OperationLogSynchronizationManager.getContext();
+    private OperationLogContext bind(@Nullable OperationLogContextStrategy strategy) {
+        OperationLogContext parent = strategy != null
+                ? strategy.getContext()
+                : OperationLogSynchronizationManager.getContext();
         OperationLogContext context = new OperationLogContextSupport(parent);
-        OperationLogSynchronizationManager.register(context);
+        if (strategy != null) {
+            strategy.setContext(context);
+        } else {
+            OperationLogSynchronizationManager.register(context);
+        }
         return context;
     }
 
-    private void unBind() {
-        OperationLogSynchronizationManager.clear();
+    private void unBind(@Nullable OperationLogContextStrategy strategy) {
+        if (strategy != null) {
+            strategy.clearContext();
+        } else {
+            OperationLogSynchronizationManager.clear();
+        }
     }
 
-    private <T, E extends Throwable> void preProcessBeforeTargetExecution(OperationLogCallback<T, E> callback,
-                                                                           OperationLogContext context) {
-        OperationLogInfo info;
-        Object previousContent = null;
-        boolean hasPrevious = false;
-
-        if (callback instanceof MethodInvocationOperationLogCallback<?, ?> methodCallback) {
-            MethodInvocation invocation = methodCallback.getInvocation();
-            Class<?> targetClass = invocation.getThis() != null ? ClassUtils.getUserClass(invocation.getThis()) : invocation.getMethod().getDeclaringClass();
-            OperationLogMetadata metadata = annotationParser.parse(invocation.getMethod(), targetClass);
-            if (metadata == null) {
-                throw new IllegalStateException("Missing @OperationLog annotation on method: " + invocation.getMethod());
+    private OperationLogCallbackHandler resolveCallbackHandler(OperationLogCallback<?, ?> callback) {
+        for (OperationLogCallbackHandler handler : this.callbackHandlers) {
+            if (handler.supports(callback)) {
+                return handler;
             }
-            BizCategory bizCategory = metadata.bizCategory();
-            String bizTargetExpr = metadata.bizTarget();
-            String bizTarget = spExprParser.referencesResult(bizTargetExpr)
-                    ? null
-                    : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizTargetExpr));
-            String bizNoExpr = metadata.bizNo();
-            String bizNo = spExprParser.referencesResult(bizNoExpr)
-                    ? null
-                    : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizNoExpr));
-            DiffSpec diffSpec = DiffSpec.declarative(metadata.before(), metadata.after(), metadata.ignoreFields());
-            info = new OperationLogInfo(bizCategory, bizTarget, bizTargetExpr, bizNo, bizNoExpr, diffSpec);
-
-            if (diffOptions.enabled() && StringUtils.isNotBlank(diffSpec.getBeforeExpr())) {
-                previousContent = evalBeforeSafely(invocation, diffSpec.getBeforeExpr());
-                hasPrevious = true;
-            }
-        } else if (callback instanceof SimpleOperationLogCallback<?, ?> simpleCallback) {
-            DiffSpec diffSpec = simpleCallback.getDiffSpec();
-            String bizNo = simpleCallback.getBizNo() == null ? null : String.valueOf(simpleCallback.getBizNo());
-            info = new OperationLogInfo(
-                    simpleCallback.getBizCategory(),
-                    simpleCallback.getBizTarget(),
-                    bizNo,
-                    null,
-                    diffSpec
-            );
-            Supplier<Object> beforeSupplier = diffSpec.getBeforeSupplier();
-            if (diffOptions.enabled() && beforeSupplier != null) {
-                previousContent = invokeSupplierSafely(beforeSupplier);
-                hasPrevious = true;
-            }
-        } else {
-            throw new IllegalStateException("Unsupported OperationLogCallback: " + callback.getClass().getName());
         }
+        throw new IllegalStateException("Unsupported OperationLogCallback: " + callback.getClass().getName());
+    }
 
+    private void preProcessBeforeTargetExecution(OperationLogCallbackHandler handler,
+                                                 OperationLogCallback<?, ?> callback,
+                                                 OperationLogContext context) {
+        OperationLogInfo info = handler.resolveInfo(callback, context);
+        if (info == null) {
+            throw new IllegalStateException("OperationLogCallbackHandler returned null OperationLogInfo for: "
+                    + callback.getClass().getName());
+        }
         context.setAttribute(OPERATION_LOG_INFO, info);
-        if (hasPrevious) {
+        if (diffOptions.enabled() && handler.hasBefore(callback, info)) {
+            Object previousContent = resolveBeforeSafely(handler, callback, info);
             context.setAttribute(PREVIOUS_CONTENT, previousContent);
         }
     }
 
-    private void postProcessSafely(MethodInvocationResult invocationResult, OperationLogContext context) {
+    private void postProcessSafely(OperationLogCallbackHandler handler,
+                                   OperationLogCallback<?, ?> callback,
+                                   MethodInvocationResult invocationResult,
+                                   OperationLogContext context) {
         try {
-            LogRecord logRecord = encapsulateLogRecord(invocationResult, context);
+            LogRecord logRecord = encapsulateLogRecord(handler, callback, invocationResult, context);
+            applyCustomizersSafely(logRecord, context);
             if (logRecordPersistenceService != null) {
                 logRecordPersistenceService.persist(logRecord);
             }
@@ -237,7 +370,10 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         }
     }
 
-    private LogRecord encapsulateLogRecord(MethodInvocationResult invocationResult, OperationLogContext context) {
+    private LogRecord encapsulateLogRecord(OperationLogCallbackHandler handler,
+                                           OperationLogCallback<?, ?> callback,
+                                           MethodInvocationResult invocationResult,
+                                           OperationLogContext context) {
         Object result = invocationResult.getResult();
         Throwable throwable = invocationResult.getThrowable();
         StopWatch performance = invocationResult.getPerformance();
@@ -265,14 +401,7 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         DiffSpec diffSpec = info.getDiffSpec();
         boolean shouldEvaluateAfter = diffOptions.enabled() && !explicitAfter && (isSuccess || diffOnFailure);
         if (shouldEvaluateAfter) {
-            if (invocation != null && StringUtils.isNotBlank(diffSpec.getAfterExpr())) {
-                currentContent = evalAfterSafely(invocation, result, throwable == null, diffSpec.getAfterExpr());
-            } else {
-                Function<Object, Object> afterFunction = diffSpec.getAfterFunction();
-                if (afterFunction != null) {
-                    currentContent = invokeAfterFunctionSafely(afterFunction, result);
-                }
-            }
+            currentContent = resolveAfterSafely(handler, callback, info, result, isSuccess);
         }
 
         List<FieldDiff> contentDiff = Collections.emptyList();
@@ -305,11 +434,65 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
                 .withTenant(this.tenant)
                 .withOperatorId(operator.getOperatorId())
                 .withOperatorName(operator.getOperatorName())
+                .withOperatorIp(operator.getIp())
                 .withRequestMapping(requestMapping)
                 .withOperationResult(isSuccess)
+                .withErrorMessage(resolveErrorMessage(throwable))
                 .withOperationTime(LocalDateTime.now())
                 .withTargetExecutionTime(performance.getTotalTimeMillis())
                 .build();
+    }
+
+    private void applyCustomizersSafely(LogRecord logRecord, OperationLogContext context) {
+        List<LogRecordCustomizer> customizers = this.logRecordCustomizers;
+        if (customizers.isEmpty()) {
+            return;
+        }
+        for (LogRecordCustomizer customizer : customizers) {
+            try {
+                customizer.customize(logRecord, context);
+            } catch (RuntimeException ex) {
+                logger.warn("Failed to apply LogRecordCustomizer '{}': {}",
+                        customizer.getClass().getName(), ex.getMessage(), ex);
+            }
+        }
+    }
+
+    @Nullable
+    private String resolveErrorMessage(@Nullable Throwable throwable) {
+        if (throwable == null) {
+            return null;
+        }
+        String message = throwable.getMessage();
+        return StringUtils.isNotBlank(message) ? message : throwable.getClass().getSimpleName();
+    }
+
+    @Nullable
+    private Object resolveBeforeSafely(OperationLogCallbackHandler handler,
+                                       OperationLogCallback<?, ?> callback,
+                                       OperationLogInfo info) {
+        try {
+            return handler.resolveBefore(callback, info);
+        } catch (RuntimeException ex) {
+            logger.warn("Failed to resolve before snapshot for callback '{}': {}",
+                    callback.getClass().getName(), ex.getMessage(), ex);
+            return null;
+        }
+    }
+
+    @Nullable
+    private Object resolveAfterSafely(OperationLogCallbackHandler handler,
+                                      OperationLogCallback<?, ?> callback,
+                                      OperationLogInfo info,
+                                      @Nullable Object result,
+                                      boolean succeeded) {
+        try {
+            return handler.resolveAfter(callback, info, result, succeeded);
+        } catch (RuntimeException ex) {
+            logger.warn("Failed to resolve after snapshot for callback '{}': {}",
+                    callback.getClass().getName(), ex.getMessage(), ex);
+            return null;
+        }
     }
 
     @Nullable
@@ -386,5 +569,113 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         return operationResultAnalyzerService == null
                 ? throwable == null
                 : operationResultAnalyzerService.isSuccess(throwable, result);
+    }
+
+    /**
+     * Built-in {@link OperationLogCallbackHandler} for AOP {@link MethodInvocationOperationLogCallback}.
+     */
+    private final class MethodInvocationCallbackHandler implements OperationLogCallbackHandler {
+
+        @Override
+        public boolean supports(OperationLogCallback<?, ?> callback) {
+            return callback instanceof MethodInvocationOperationLogCallback<?, ?>;
+        }
+
+        @Override
+        public MethodInvocation resolveInvocation(OperationLogCallback<?, ?> callback) {
+            return ((MethodInvocationOperationLogCallback<?, ?>) callback).getInvocation();
+        }
+
+        @Override
+        public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback, OperationLogContext context) {
+            MethodInvocation invocation = ((MethodInvocationOperationLogCallback<?, ?>) callback).getInvocation();
+            Class<?> targetClass = invocation.getThis() != null
+                    ? ClassUtils.getUserClass(invocation.getThis())
+                    : invocation.getMethod().getDeclaringClass();
+            OperationLogMetadata metadata = annotationParser.parse(invocation.getMethod(), targetClass);
+            if (metadata == null) {
+                throw new IllegalStateException("Missing @OperationLog annotation on method: " + invocation.getMethod());
+            }
+            BizCategory bizCategory = metadata.bizCategory();
+            String bizTargetExpr = metadata.bizTarget();
+            String bizTarget = spExprParser.referencesResult(bizTargetExpr)
+                    ? null
+                    : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizTargetExpr));
+            String bizNoExpr = metadata.bizNo();
+            String bizNo = spExprParser.referencesResult(bizNoExpr)
+                    ? null
+                    : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizNoExpr));
+            DiffSpec diffSpec = DiffSpec.declarative(metadata.before(), metadata.after(), metadata.ignoreFields());
+            return new OperationLogInfo(bizCategory, bizTarget, bizTargetExpr, bizNo, bizNoExpr, diffSpec);
+        }
+
+        @Override
+        public boolean hasBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+            return StringUtils.isNotBlank(info.getDiffSpec().getBeforeExpr());
+        }
+
+        @Override
+        @Nullable
+        public Object resolveBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+            MethodInvocation invocation = ((MethodInvocationOperationLogCallback<?, ?>) callback).getInvocation();
+            return evalBeforeSafely(invocation, info.getDiffSpec().getBeforeExpr());
+        }
+
+        @Override
+        @Nullable
+        public Object resolveAfter(OperationLogCallback<?, ?> callback, OperationLogInfo info,
+                                    @Nullable Object result, boolean succeeded) {
+            DiffSpec diffSpec = info.getDiffSpec();
+            if (StringUtils.isBlank(diffSpec.getAfterExpr())) {
+                return null;
+            }
+            MethodInvocation invocation = ((MethodInvocationOperationLogCallback<?, ?>) callback).getInvocation();
+            return evalAfterSafely(invocation, result, succeeded, diffSpec.getAfterExpr());
+        }
+    }
+
+    /**
+     * Built-in {@link OperationLogCallbackHandler} for programmatic {@link SimpleOperationLogCallback}.
+     */
+    private final class SimpleCallbackHandler implements OperationLogCallbackHandler {
+
+        @Override
+        public boolean supports(OperationLogCallback<?, ?> callback) {
+            return callback instanceof SimpleOperationLogCallback<?, ?>;
+        }
+
+        @Override
+        public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback, OperationLogContext context) {
+            SimpleOperationLogCallback<?, ?> simpleCallback = (SimpleOperationLogCallback<?, ?>) callback;
+            DiffSpec diffSpec = simpleCallback.getDiffSpec();
+            String bizNo = simpleCallback.getBizNo() == null ? null : String.valueOf(simpleCallback.getBizNo());
+            return new OperationLogInfo(
+                    simpleCallback.getBizCategory(),
+                    simpleCallback.getBizTarget(),
+                    bizNo,
+                    null,
+                    diffSpec
+            );
+        }
+
+        @Override
+        public boolean hasBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+            return info.getDiffSpec().getBeforeSupplier() != null;
+        }
+
+        @Override
+        @Nullable
+        public Object resolveBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+            Supplier<Object> beforeSupplier = info.getDiffSpec().getBeforeSupplier();
+            return beforeSupplier == null ? null : invokeSupplierSafely(beforeSupplier);
+        }
+
+        @Override
+        @Nullable
+        public Object resolveAfter(OperationLogCallback<?, ?> callback, OperationLogInfo info,
+                                    @Nullable Object result, boolean succeeded) {
+            Function<Object, Object> afterFunction = info.getDiffSpec().getAfterFunction();
+            return afterFunction == null ? null : invokeAfterFunctionSafely(afterFunction, result);
+        }
     }
 }

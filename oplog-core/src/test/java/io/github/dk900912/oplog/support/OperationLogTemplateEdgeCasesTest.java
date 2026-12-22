@@ -7,11 +7,13 @@ import io.github.dk900912.oplog.context.OperationLogDiffContext;
 import io.github.dk900912.oplog.context.OperationLogSynchronizationManager;
 import io.github.dk900912.oplog.model.BizCategory;
 import io.github.dk900912.oplog.model.LogRecord;
+import io.github.dk900912.oplog.model.OperationLogInfo;
 import io.github.dk900912.oplog.model.Operator;
 import io.github.dk900912.oplog.support.diff.DefaultDiffEngine;
 import io.github.dk900912.oplog.support.diff.DefaultTextDiffFormatter;
 import io.github.dk900912.oplog.support.diff.DiffMode;
 import io.github.dk900912.oplog.support.diff.DiffOptions;
+import io.github.dk900912.oplog.support.diff.DiffSpec;
 import io.github.dk900912.oplog.support.diff.FieldDiff;
 import org.aopalliance.intercept.MethodInvocation;
 import org.junit.jupiter.api.AfterEach;
@@ -149,6 +151,105 @@ class OperationLogTemplateEdgeCasesTest {
         assertThat(records.get(1).getPreviousContent()).isNull();
         assertThat(records.get(1).getCurrentContent()).isNull();
         assertThat(records.get(1).getContentDiff()).isEmpty();
+
+        // diff.enabled=false must also suppress custom OperationLogCallbackHandler snapshot hooks
+        AtomicInteger beforeCalls = new AtomicInteger();
+        AtomicInteger afterCalls = new AtomicInteger();
+        template.addCallbackHandler(new OperationLogCallbackHandler() {
+            @Override
+            public boolean supports(OperationLogCallback<?, ?> callback) {
+                return callback instanceof SnapshotCallback;
+            }
+
+            @Override
+            public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback, OperationLogContext context) {
+                return new OperationLogInfo(BizCategory.UPDATE, "ITEM", "3", null, DiffSpec.empty());
+            }
+
+            @Override
+            public boolean hasBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+                beforeCalls.incrementAndGet();
+                return true;
+            }
+
+            @Override
+            public Object resolveBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+                beforeCalls.incrementAndGet();
+                return new Item(3L, "old");
+            }
+
+            @Override
+            public Object resolveAfter(OperationLogCallback<?, ?> callback, OperationLogInfo info,
+                                        Object result, boolean succeeded) {
+                afterCalls.incrementAndGet();
+                return new Item(3L, "new");
+            }
+        });
+        template.execute(new SnapshotCallback());
+        assertThat(beforeCalls.get()).isZero();
+        assertThat(afterCalls.get()).isZero();
+        assertThat(records).hasSize(3);
+        assertThat(records.get(2).getPreviousContent()).isNull();
+        assertThat(records.get(2).getCurrentContent()).isNull();
+        assertThat(records.get(2).getContentDiff()).isEmpty();
+    }
+
+    @Test
+    void shouldIsolateCustomCallbackHandlerSnapshotFailuresAndRejectNullInfo() {
+        List<LogRecord> records = new ArrayList<>();
+        OperationLogTemplate template = new OperationLogTemplate("t");
+        template.setOperatorService(() -> new Operator("u", "U"));
+        template.setLogRecordPersistenceService(records::add);
+
+        template.addCallbackHandler(new OperationLogCallbackHandler() {
+            @Override
+            public boolean supports(OperationLogCallback<?, ?> callback) {
+                return callback instanceof SnapshotCallback;
+            }
+
+            @Override
+            public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback, OperationLogContext context) {
+                return new OperationLogInfo(BizCategory.UPDATE, "ITEM", "10", null, DiffSpec.empty());
+            }
+
+            @Override
+            public boolean hasBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+                return true;
+            }
+
+            @Override
+            public Object resolveBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+                throw new RuntimeException("custom before failed");
+            }
+
+            @Override
+            public Object resolveAfter(OperationLogCallback<?, ?> callback, OperationLogInfo info,
+                                        Object result, boolean succeeded) {
+                throw new RuntimeException("custom after failed");
+            }
+        });
+
+        String result = template.execute(new SnapshotCallback());
+        assertThat(result).isEqualTo("done");
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).isOperationResult()).isTrue();
+        assertThat(records.get(0).getContentDiff()).isEmpty();
+
+        template.setCallbackHandlers(List.of(new OperationLogCallbackHandler() {
+            @Override
+            public boolean supports(OperationLogCallback<?, ?> callback) {
+                return callback instanceof SnapshotCallback;
+            }
+
+            @Override
+            public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback, OperationLogContext context) {
+                return null;
+            }
+        }));
+        assertThatThrownBy(() -> template.execute(new SnapshotCallback()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("returned null OperationLogInfo");
+        assertThat(OperationLogSynchronizationManager.getContext()).isNull();
     }
 
     @Test
@@ -367,6 +468,13 @@ class OperationLogTemplateEdgeCasesTest {
     }
 
     record Item(Long id, String name) {}
+
+    static class SnapshotCallback implements OperationLogCallback<String, RuntimeException> {
+        @Override
+        public String doWithOperationLog(OperationLogContext context) {
+            return "done";
+        }
+    }
 
     static class CreateService {
         @OperationLog(bizCategory = BizCategory.CREATE, bizTarget = "ITEM", bizNo = "#result.id", after = "#result")
