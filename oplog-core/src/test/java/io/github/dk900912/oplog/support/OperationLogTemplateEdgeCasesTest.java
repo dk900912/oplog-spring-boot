@@ -16,9 +16,11 @@ import io.github.dk900912.oplog.diff.DiffMode;
 import io.github.dk900912.oplog.diff.DiffOptions;
 import io.github.dk900912.oplog.diff.DiffSpec;
 import io.github.dk900912.oplog.diff.FieldDiff;
+import io.github.dk900912.oplog.parser.OperationLogSpelParser;
 import org.aopalliance.intercept.MethodInvocation;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 
 import java.io.IOException;
 import java.lang.reflect.AccessibleObject;
@@ -466,6 +468,113 @@ class OperationLogTemplateEdgeCasesTest {
             assertThat(diffs.get(0).after()).isEqualTo("new-" + id);
         }
         assertThat(records).allMatch(LogRecord::isOperationResult);
+    }
+
+    @Test
+    void shouldUseConsistentConfigSnapshotPerExecutionUnderConcurrentMutation() throws Exception {
+        List<LogRecord> initialSink = new CopyOnWriteArrayList<>();
+        List<LogRecord> updatedSink = new CopyOnWriteArrayList<>();
+        OperationLogTemplate template = new OperationLogTemplate("snapshot");
+        template.setOperatorService(() -> new Operator("op-initial", "Initial"));
+        template.setLogRecordPersistenceService(initialSink::add);
+
+        // 1. Deterministic mid-flight mutation must not tear the in-flight execution
+        template.execute(SimpleOperationLogCallback.<Item, RuntimeException>builder()
+                .bizCategory(BizCategory.UPDATE)
+                .bizTarget("ITEM")
+                .bizNo("mid-flight")
+                .before(() -> new Item(1L, "old"))
+                .after(r -> r)
+                .action(() -> {
+                    template.setOperatorService(() -> new Operator("op-updated", "Updated"));
+                    template.setLogRecordPersistenceService(updatedSink::add);
+                    template.setDiffOptions(DiffOptions.builder().enabled(false).build());
+                    template.setDiffEngine((b, a, opts) -> {
+                        throw new AssertionError("in-flight execution should not observe mutated diffEngine");
+                    });
+                    return new Item(1L, "new");
+                })
+                .build());
+
+        assertThat(initialSink).hasSize(1);
+        assertThat(updatedSink).isEmpty();
+        assertThat(initialSink.get(0).getOperatorId()).isEqualTo("op-initial");
+        assertThat(initialSink.get(0).getContentDiff()).hasSize(1);
+
+        // 2. Concurrent execution + live config updates remain consistent with no errors
+        List<LogRecord> sinkA = new CopyOnWriteArrayList<>();
+        List<LogRecord> sinkB = new CopyOnWriteArrayList<>();
+        OperationLogTemplate concurrent = new OperationLogTemplate("live-update");
+        DefaultListableBeanFactory bf = new DefaultListableBeanFactory();
+        concurrent.setBeanFactory(bf);
+        concurrent.setOperatorService(() -> new Operator("uA", "A"));
+        concurrent.setLogRecordPersistenceService(sinkA::add);
+
+        int workerThreads = 8;
+        int iterations = 30;
+        ExecutorService pool = Executors.newFixedThreadPool(workerThreads + 1);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        try {
+            futures.add(pool.submit(() -> {
+                try {
+                    start.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                for (int i = 0; i < iterations * 2; i++) {
+                    boolean toggle = (i % 2 == 0);
+                    concurrent.setOperatorService(() -> new Operator(toggle ? "uA" : "uB", toggle ? "A" : "B"));
+                    concurrent.setLogRecordPersistenceService(toggle ? sinkA::add : sinkB::add);
+                    concurrent.setDiffOptions(DiffOptions.builder().enabled(toggle).build());
+                    concurrent.setDiffOnFailure(!toggle);
+                    concurrent.setDiffEngine(new DefaultDiffEngine());
+                    concurrent.setDiffFormatter(new DefaultTextDiffFormatter());
+                    concurrent.setSpelParser(new OperationLogSpelParser());
+                }
+            }));
+            for (int t = 0; t < workerThreads; t++) {
+                final int threadId = t;
+                futures.add(pool.submit(() -> {
+                    try {
+                        start.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    for (int i = 0; i < iterations; i++) {
+                        String id = threadId + "-" + i;
+                        concurrent.execute(SimpleOperationLogCallback.<Item, RuntimeException>builder()
+                                .bizCategory(BizCategory.UPDATE)
+                                .bizTarget("ITEM")
+                                .bizNo(id)
+                                .before(() -> new Item(1L, "old-" + id))
+                                .after(r -> r)
+                                .action(() -> new Item(1L, "new-" + id))
+                                .build());
+                        assertThat(OperationLogSynchronizationManager.getContext()).isNull();
+                    }
+                }));
+            }
+            start.countDown();
+            for (Future<?> f : futures) {
+                f.get();
+            }
+        } finally {
+            pool.shutdown();
+        }
+
+        List<LogRecord> allRecords = new ArrayList<>(sinkA.size() + sinkB.size());
+        allRecords.addAll(sinkA);
+        allRecords.addAll(sinkB);
+        assertThat(allRecords).hasSize(workerThreads * iterations);
+        assertThat(allRecords).allMatch(LogRecord::isOperationResult);
+        for (LogRecord record : allRecords) {
+            if (!record.getContentDiff().isEmpty()) {
+                assertThat(record.getContentDiffText()).isNotBlank();
+                assertThat(record.getPreviousContent()).isNotNull();
+                assertThat(record.getCurrentContent()).isNotNull();
+            }
+        }
     }
 
     record Item(Long id, String name) {}

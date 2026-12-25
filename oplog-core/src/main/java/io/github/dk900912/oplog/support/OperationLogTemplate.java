@@ -63,25 +63,29 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     private static final Logger logger = LoggerFactory.getLogger(OperationLogTemplate.class);
 
-    private OperatorService operatorService;
+    private volatile OperatorService operatorService;
 
-    private LogRecordPersistenceService logRecordPersistenceService;
+    private volatile LogRecordPersistenceService logRecordPersistenceService;
 
-    private OperationResultAnalyzerService operationResultAnalyzerService;
+    private volatile OperationResultAnalyzerService operationResultAnalyzerService;
 
-    private DiffEngine diffEngine = new DefaultDiffEngine();
+    private volatile DiffEngine diffEngine = new DefaultDiffEngine();
 
-    private DiffFormatter diffFormatter = new DefaultTextDiffFormatter();
+    private volatile DiffFormatter diffFormatter = new DefaultTextDiffFormatter();
 
-    private DiffOptions diffOptions = DiffOptions.defaults();
+    private volatile DiffOptions diffOptions = DiffOptions.defaults();
 
-    private boolean diffOnFailure = false;
+    private volatile boolean diffOnFailure = false;
 
-    private OperationLogSpelParser spExprParser;
+    private final Object spelParserMonitor = new Object();
 
-    private EndpointResolver endpointResolver;
+    private volatile @Nullable BeanFactory beanFactory;
 
-    private OperationLogMetadataParser annotationParser;
+    private volatile OperationLogSpelParser spExprParser;
+
+    private volatile EndpointResolver endpointResolver;
+
+    private volatile OperationLogMetadataParser annotationParser;
 
     private volatile @Nullable OperationLogContextStrategy contextStrategy;
 
@@ -113,7 +117,10 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     @Override
     public void setBeanFactory(BeanFactory beanFactory) throws BeansException {
-        this.spExprParser.setBeanFactory(beanFactory);
+        synchronized (this.spelParserMonitor) {
+            this.beanFactory = beanFactory;
+            this.spExprParser.setBeanFactory(beanFactory);
+        }
     }
 
     public void setOperatorService(OperatorService operatorService) {
@@ -228,11 +235,18 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     /**
      * Set the {@link OperationLogSpelParser} used for metadata and snapshot expression evaluation.
+     * Preserves any {@link BeanFactory} already injected via {@link #setBeanFactory(BeanFactory)}.
      *
      * @param spelParser the SpEL parser to use (must not be {@code null})
      */
     public void setSpelParser(OperationLogSpelParser spelParser) {
-        this.spExprParser = Objects.requireNonNull(spelParser, "spelParser must not be null");
+        Objects.requireNonNull(spelParser, "spelParser must not be null");
+        synchronized (this.spelParserMonitor) {
+            if (this.beanFactory != null) {
+                spelParser.setBeanFactory(this.beanFactory);
+            }
+            this.spExprParser = spelParser;
+        }
     }
 
     /**
@@ -277,6 +291,23 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         this.callbackHandlers = Collections.unmodifiableList(combined);
     }
 
+    private ExecutionConfig captureConfig() {
+        return new ExecutionConfig(
+                this.operatorService,
+                this.logRecordPersistenceService,
+                this.operationResultAnalyzerService,
+                this.diffEngine,
+                this.diffFormatter,
+                this.diffOptions,
+                this.diffOnFailure,
+                this.spExprParser,
+                this.endpointResolver,
+                this.annotationParser,
+                this.logRecordCustomizers,
+                this.callbackHandlers
+        );
+    }
+
     @Override
     public final <T, E extends Throwable> T execute(OperationLogCallback<T, E> operationLogCallback) throws E {
         Assert.notNull(operationLogCallback, "Callback instance must not be null");
@@ -285,8 +316,16 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     @SuppressWarnings("unchecked")
     protected <T, E extends Throwable> T doExecute(OperationLogCallback<T, E> operationLogCallback) throws E {
+        ExecutionConfig config = captureConfig();
         OperationLogContextStrategy strategy = this.contextStrategy;
-        OperationLogContext context = bind(strategy);
+        OperationLogContextStrategy effectiveStrategy = strategy != null
+                ? strategy
+                : OperationLogSynchronizationManager.getDefaultStrategy();
+        boolean pushStrategy = strategy != null || OperationLogSynchronizationManager.hasActiveStrategy();
+        OperationLogContext parent = effectiveStrategy.getContext();
+        OperationLogContext context = new OperationLogContextSupport(parent);
+        boolean pushed = false;
+        effectiveStrategy.setContext(context);
         E targetThrowable = null;
         T result = null;
         StopWatch stopWatch = new StopWatch();
@@ -294,9 +333,13 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         OperationLogCallbackHandler handler = null;
         MethodInvocation invocation = null;
         try {
-            handler = resolveCallbackHandler(operationLogCallback);
+            if (pushStrategy) {
+                OperationLogSynchronizationManager.pushStrategy(effectiveStrategy);
+                pushed = true;
+            }
+            handler = resolveCallbackHandler(operationLogCallback, config);
             invocation = handler.resolveInvocation(operationLogCallback);
-            preProcessBeforeTargetExecution(handler, operationLogCallback, context);
+            preProcessBeforeTargetExecution(handler, operationLogCallback, context, config);
             preProcessCompleted = true;
 
             stopWatch.start();
@@ -308,12 +351,12 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
                 stopWatch.stop();
             }
         } finally {
-            unBind(strategy);
+            unBind(effectiveStrategy, pushed);
         }
 
         if (preProcessCompleted) {
             postProcessSafely(handler, operationLogCallback,
-                    new MethodInvocationResult(invocation, result, targetThrowable, stopWatch), context);
+                    new MethodInvocationResult(invocation, result, targetThrowable, stopWatch), context, config);
         }
 
         if (targetThrowable != null) {
@@ -322,29 +365,19 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         return result;
     }
 
-    private OperationLogContext bind(@Nullable OperationLogContextStrategy strategy) {
-        OperationLogContext parent = strategy != null
-                ? strategy.getContext()
-                : OperationLogSynchronizationManager.getContext();
-        OperationLogContext context = new OperationLogContextSupport(parent);
-        if (strategy != null) {
-            strategy.setContext(context);
-        } else {
-            OperationLogSynchronizationManager.register(context);
-        }
-        return context;
-    }
-
-    private void unBind(@Nullable OperationLogContextStrategy strategy) {
-        if (strategy != null) {
-            strategy.clearContext();
-        } else {
-            OperationLogSynchronizationManager.clear();
+    private void unBind(OperationLogContextStrategy effectiveStrategy, boolean pushed) {
+        try {
+            effectiveStrategy.clearContext();
+        } finally {
+            if (pushed) {
+                OperationLogSynchronizationManager.popStrategy();
+            }
         }
     }
 
-    private OperationLogCallbackHandler resolveCallbackHandler(OperationLogCallback<?, ?> callback) {
-        for (OperationLogCallbackHandler handler : this.callbackHandlers) {
+    private OperationLogCallbackHandler resolveCallbackHandler(OperationLogCallback<?, ?> callback,
+                                                               ExecutionConfig config) {
+        for (OperationLogCallbackHandler handler : config.callbackHandlers()) {
             if (handler.supports(callback)) {
                 return handler;
             }
@@ -354,15 +387,18 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     private void preProcessBeforeTargetExecution(OperationLogCallbackHandler handler,
                                                  OperationLogCallback<?, ?> callback,
-                                                 OperationLogContext context) {
-        OperationLogInfo info = handler.resolveInfo(callback, context);
+                                                 OperationLogContext context,
+                                                 ExecutionConfig config) {
+        OperationLogInfo info = handler instanceof SnapshotAwareCallbackHandler snapshotAware
+                ? snapshotAware.resolveInfo(callback, context, config)
+                : handler.resolveInfo(callback, context);
         if (info == null) {
             throw new IllegalStateException("OperationLogCallbackHandler returned null OperationLogInfo for: "
                     + callback.getClass().getName());
         }
         context.setAttribute(OPERATION_LOG_INFO, info);
-        if (diffOptions.enabled() && handler.hasBefore(callback, info)) {
-            Object previousContent = resolveBeforeSafely(handler, callback, info);
+        if (config.diffOptions().enabled() && handler.hasBefore(callback, info)) {
+            Object previousContent = resolveBeforeSafely(handler, callback, info, config);
             context.setAttribute(PREVIOUS_CONTENT, previousContent);
         }
     }
@@ -370,70 +406,86 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
     private void postProcessSafely(OperationLogCallbackHandler handler,
                                    OperationLogCallback<?, ?> callback,
                                    MethodInvocationResult invocationResult,
-                                   OperationLogContext context) {
+                                   OperationLogContext context,
+                                   ExecutionConfig config) {
         try {
-            LogRecord logRecord = encapsulateLogRecord(handler, callback, invocationResult, context);
-            applyCustomizersSafely(logRecord, context);
-            if (logRecordPersistenceService != null) {
-                logRecordPersistenceService.persist(logRecord);
+            LogRecord logRecord = encapsulateLogRecord(handler, callback, invocationResult, context, config);
+            applyCustomizersSafely(logRecord, context, config);
+            LogRecordPersistenceService persistenceService = config.logRecordPersistenceService();
+            if (persistenceService != null) {
+                persistenceService.persist(logRecord);
             }
-        } catch (Throwable ex) {
+        } catch (Exception ex) {
             // Never let operation-log persistence failures mask the original business exception or break the call.
             logger.error("Failed to record or persist operation log: {}", ex.getMessage(), ex);
+        } catch (Error err) {
+            logger.error("Fatal error while recording or persisting operation log: {}", err.getMessage(), err);
+            Throwable businessThrowable = invocationResult.getThrowable();
+            if (businessThrowable == null) {
+                throw err;
+            }
+            if (err != businessThrowable) {
+                businessThrowable.addSuppressed(err);
+            }
         }
     }
 
     private LogRecord encapsulateLogRecord(OperationLogCallbackHandler handler,
                                            OperationLogCallback<?, ?> callback,
                                            MethodInvocationResult invocationResult,
-                                           OperationLogContext context) {
+                                           OperationLogContext context,
+                                           ExecutionConfig config) {
         Object result = invocationResult.getResult();
         Throwable throwable = invocationResult.getThrowable();
         StopWatch performance = invocationResult.getPerformance();
         MethodInvocation invocation = invocationResult.getMethodInvocation();
 
         OperationLogInfo info = (OperationLogInfo) context.getAttribute(OPERATION_LOG_INFO);
-        boolean isSuccess = isSuccess(throwable, result);
+        boolean isSuccess = isSuccess(throwable, result, config.operationResultAnalyzerService());
 
+        OperationLogSpelParser spelParser = config.spExprParser();
         // Support deferred #result-based bizTarget / bizNo evaluation (e.g. CREATE returning generated ID).
         String bizTarget = info.getBizTarget();
-        if (bizTarget == null && invocation != null && spExprParser.referencesResult(info.getBizTargetExpr()) && throwable == null) {
-            Object resolved = spExprParser.parseExpression(invocation, result, true, info.getBizTargetExpr());
+        if (bizTarget == null && invocation != null && spelParser.referencesResult(info.getBizTargetExpr()) && throwable == null) {
+            Object resolved = spelParser.parseExpression(invocation, result, true, info.getBizTargetExpr());
             bizTarget = resolved == null ? null : String.valueOf(resolved);
         }
         String bizNo = info.getBizNo();
-        if (bizNo == null && invocation != null && spExprParser.referencesResult(info.getBizNoExpr()) && throwable == null) {
-            Object resolved = spExprParser.parseExpression(invocation, result, true, info.getBizNoExpr());
+        if (bizNo == null && invocation != null && spelParser.referencesResult(info.getBizNoExpr()) && throwable == null) {
+            Object resolved = spelParser.parseExpression(invocation, result, true, info.getBizNoExpr());
             bizNo = resolved == null ? null : String.valueOf(resolved);
         }
 
-        Object previousContent = diffOptions.enabled() ? context.getAttribute(PREVIOUS_CONTENT) : null;
-        Object currentContent = diffOptions.enabled() ? context.getAttribute(CURRENT_CONTENT) : null;
+        DiffOptions diffOpts = config.diffOptions();
+        boolean evalOnFailure = config.diffOnFailure();
+        Object previousContent = diffOpts.enabled() ? context.getAttribute(PREVIOUS_CONTENT) : null;
+        Object currentContent = diffOpts.enabled() ? context.getAttribute(CURRENT_CONTENT) : null;
         boolean explicitAfter = Boolean.TRUE.equals(context.getAttribute(HAS_CURRENT_CONTENT));
 
         DiffSpec diffSpec = info.getDiffSpec();
-        boolean shouldEvaluateAfter = diffOptions.enabled() && !explicitAfter && (isSuccess || diffOnFailure);
+        boolean shouldEvaluateAfter = diffOpts.enabled() && !explicitAfter && (isSuccess || evalOnFailure);
         if (shouldEvaluateAfter) {
-            currentContent = resolveAfterSafely(handler, callback, info, result, isSuccess);
+            currentContent = resolveAfterSafely(handler, callback, info, result, isSuccess, config);
         }
 
         List<FieldDiff> contentDiff = Collections.emptyList();
         String contentDiffText = "";
-        boolean shouldDiff = diffOptions.enabled()
-                && (isSuccess || diffOnFailure)
+        boolean shouldDiff = diffOpts.enabled()
+                && (isSuccess || evalOnFailure)
                 && (previousContent != null || currentContent != null);
         if (shouldDiff) {
-            contentDiff = computeDiffSafely(previousContent, currentContent, diffSpec);
-            contentDiffText = formatDiffSafely(contentDiff);
+            contentDiff = computeDiffSafely(previousContent, currentContent, diffSpec, diffOpts, config.diffEngine());
+            contentDiffText = formatDiffSafely(contentDiff, config.diffFormatter());
         }
 
-        Operator operator = getOperator();
+        Operator operator = getOperator(config.operatorService());
         Class<?> targetClass = (invocation != null && invocation.getThis() != null)
                 ? ClassUtils.getUserClass(invocation.getThis())
                 : null;
+        EndpointResolver resolver = config.endpointResolver();
         String requestMapping = Optional.ofNullable(invocation)
                 .map(MethodInvocation::getMethod)
-                .map(method -> endpointResolver.resolve(method, targetClass))
+                .map(method -> resolver.resolve(method, targetClass))
                 .orElse(null);
         String operationCategoryCode = StringUtils.isNotBlank(info.getBizCategoryCode())
                 ? info.getBizCategoryCode().trim()
@@ -460,8 +512,8 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
                 .build();
     }
 
-    private void applyCustomizersSafely(LogRecord logRecord, OperationLogContext context) {
-        List<LogRecordCustomizer> customizers = this.logRecordCustomizers;
+    private void applyCustomizersSafely(LogRecord logRecord, OperationLogContext context, ExecutionConfig config) {
+        List<LogRecordCustomizer> customizers = config.logRecordCustomizers();
         if (customizers.isEmpty()) {
             return;
         }
@@ -487,9 +539,12 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
     @Nullable
     private Object resolveBeforeSafely(OperationLogCallbackHandler handler,
                                        OperationLogCallback<?, ?> callback,
-                                       OperationLogInfo info) {
+                                       OperationLogInfo info,
+                                       ExecutionConfig config) {
         try {
-            return handler.resolveBefore(callback, info);
+            return handler instanceof SnapshotAwareCallbackHandler snapshotAware
+                    ? snapshotAware.resolveBefore(callback, info, config)
+                    : handler.resolveBefore(callback, info);
         } catch (RuntimeException ex) {
             logger.warn("Failed to resolve before snapshot for callback '{}': {}",
                     callback.getClass().getName(), ex.getMessage(), ex);
@@ -502,9 +557,12 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
                                       OperationLogCallback<?, ?> callback,
                                       OperationLogInfo info,
                                       @Nullable Object result,
-                                      boolean succeeded) {
+                                      boolean succeeded,
+                                      ExecutionConfig config) {
         try {
-            return handler.resolveAfter(callback, info, result, succeeded);
+            return handler instanceof SnapshotAwareCallbackHandler snapshotAware
+                    ? snapshotAware.resolveAfter(callback, info, result, succeeded, config)
+                    : handler.resolveAfter(callback, info, result, succeeded);
         } catch (RuntimeException ex) {
             logger.warn("Failed to resolve after snapshot for callback '{}': {}",
                     callback.getClass().getName(), ex.getMessage(), ex);
@@ -513,9 +571,9 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
     }
 
     @Nullable
-    private Object evalBeforeSafely(MethodInvocation invocation, String expr) {
+    private Object evalBeforeSafely(OperationLogSpelParser spelParser, MethodInvocation invocation, String expr) {
         try {
-            return spExprParser.parseExpression(invocation, null, false, expr);
+            return spelParser.parseExpression(invocation, null, false, expr);
         } catch (RuntimeException ex) {
             logger.warn("Failed to evaluate before snapshot expression '{}': {}", expr, ex.getMessage(), ex);
             return null;
@@ -523,9 +581,10 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
     }
 
     @Nullable
-    private Object evalAfterSafely(MethodInvocation invocation, @Nullable Object result, boolean hasResult, String expr) {
+    private Object evalAfterSafely(OperationLogSpelParser spelParser, MethodInvocation invocation,
+                                   @Nullable Object result, boolean hasResult, String expr) {
         try {
-            return spExprParser.parseExpression(invocation, result, hasResult, expr);
+            return spelParser.parseExpression(invocation, result, hasResult, expr);
         } catch (RuntimeException ex) {
             logger.warn("Failed to evaluate after snapshot expression '{}': {}", expr, ex.getMessage(), ex);
             return null;
@@ -554,7 +613,9 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
     private List<FieldDiff> computeDiffSafely(@Nullable Object previousContent,
                                               @Nullable Object currentContent,
-                                              DiffSpec diffSpec) {
+                                              DiffSpec diffSpec,
+                                              DiffOptions diffOptions,
+                                              DiffEngine diffEngine) {
         try {
             DiffOptions effectiveOptions = diffOptions.mergeIgnoreFields(diffSpec.getIgnoreFields());
             return diffEngine.diff(previousContent, currentContent, effectiveOptions);
@@ -564,7 +625,7 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         }
     }
 
-    private String formatDiffSafely(List<FieldDiff> diffs) {
+    private String formatDiffSafely(List<FieldDiff> diffs, DiffFormatter diffFormatter) {
         if (diffs == null || diffs.isEmpty()) {
             return "";
         }
@@ -576,22 +637,62 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         }
     }
 
-    private Operator getOperator() {
+    private Operator getOperator(@Nullable OperatorService operatorService) {
         return Optional.ofNullable(operatorService)
                 .map(OperatorService::getOperator)
                 .orElseGet(Operator::new);
     }
 
-    private boolean isSuccess(@Nullable Throwable throwable, @Nullable Object result) {
-        return operationResultAnalyzerService == null
+    private boolean isSuccess(@Nullable Throwable throwable,
+                              @Nullable Object result,
+                              @Nullable OperationResultAnalyzerService analyzerService) {
+        return analyzerService == null
                 ? throwable == null
-                : operationResultAnalyzerService.isSuccess(throwable, result);
+                : analyzerService.isSuccess(throwable, result);
+    }
+
+    private record ExecutionConfig(
+            @Nullable OperatorService operatorService,
+            @Nullable LogRecordPersistenceService logRecordPersistenceService,
+            @Nullable OperationResultAnalyzerService operationResultAnalyzerService,
+            DiffEngine diffEngine,
+            DiffFormatter diffFormatter,
+            DiffOptions diffOptions,
+            boolean diffOnFailure,
+            OperationLogSpelParser spExprParser,
+            EndpointResolver endpointResolver,
+            OperationLogMetadataParser annotationParser,
+            List<LogRecordCustomizer> logRecordCustomizers,
+            List<OperationLogCallbackHandler> callbackHandlers
+    ) {}
+
+    private interface SnapshotAwareCallbackHandler extends OperationLogCallbackHandler {
+
+        OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback,
+                                     OperationLogContext context,
+                                     ExecutionConfig config);
+
+        @Nullable
+        default Object resolveBefore(OperationLogCallback<?, ?> callback,
+                                     OperationLogInfo info,
+                                     ExecutionConfig config) {
+            return null;
+        }
+
+        @Nullable
+        default Object resolveAfter(OperationLogCallback<?, ?> callback,
+                                    OperationLogInfo info,
+                                    @Nullable Object result,
+                                    boolean succeeded,
+                                    ExecutionConfig config) {
+            return null;
+        }
     }
 
     /**
      * Built-in {@link OperationLogCallbackHandler} for AOP {@link MethodInvocationOperationLogCallback}.
      */
-    private final class MethodInvocationCallbackHandler implements OperationLogCallbackHandler {
+    private final class MethodInvocationCallbackHandler implements SnapshotAwareCallbackHandler {
 
         @Override
         public boolean supports(OperationLogCallback<?, ?> callback) {
@@ -605,23 +706,31 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
         @Override
         public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback, OperationLogContext context) {
+            return resolveInfo(callback, context, captureConfig());
+        }
+
+        @Override
+        public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback,
+                                            OperationLogContext context,
+                                            ExecutionConfig config) {
             MethodInvocation invocation = ((MethodInvocationOperationLogCallback<?, ?>) callback).getInvocation();
             Class<?> targetClass = invocation.getThis() != null
                     ? ClassUtils.getUserClass(invocation.getThis())
                     : invocation.getMethod().getDeclaringClass();
-            OperationLogMetadata metadata = annotationParser.parse(invocation.getMethod(), targetClass);
+            OperationLogMetadata metadata = config.annotationParser().parse(invocation.getMethod(), targetClass);
             if (metadata == null) {
                 throw new IllegalStateException("Missing @OperationLog annotation on method: " + invocation.getMethod());
             }
+            OperationLogSpelParser spelParser = config.spExprParser();
             BizCategory bizCategory = metadata.bizCategory();
             String bizTargetExpr = metadata.bizTarget();
-            String bizTarget = spExprParser.referencesResult(bizTargetExpr)
+            String bizTarget = spelParser.referencesResult(bizTargetExpr)
                     ? null
-                    : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizTargetExpr));
+                    : spelParser.parseString(new SpelEvaluationTarget(invocation, null, bizTargetExpr));
             String bizNoExpr = metadata.bizNo();
-            String bizNo = spExprParser.referencesResult(bizNoExpr)
+            String bizNo = spelParser.referencesResult(bizNoExpr)
                     ? null
-                    : spExprParser.parseString(new SpelEvaluationTarget(invocation, null, bizNoExpr));
+                    : spelParser.parseString(new SpelEvaluationTarget(invocation, null, bizNoExpr));
             DiffSpec diffSpec = DiffSpec.declarative(metadata.before(), metadata.after(), metadata.ignoreFields());
             return new OperationLogInfo(bizCategory, metadata.bizCategoryCode(), bizTarget, bizTargetExpr, bizNo, bizNoExpr, diffSpec);
         }
@@ -634,27 +743,45 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         @Override
         @Nullable
         public Object resolveBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+            return resolveBefore(callback, info, captureConfig());
+        }
+
+        @Override
+        @Nullable
+        public Object resolveBefore(OperationLogCallback<?, ?> callback,
+                                    OperationLogInfo info,
+                                    ExecutionConfig config) {
             MethodInvocation invocation = ((MethodInvocationOperationLogCallback<?, ?>) callback).getInvocation();
-            return evalBeforeSafely(invocation, info.getDiffSpec().getBeforeExpr());
+            return evalBeforeSafely(config.spExprParser(), invocation, info.getDiffSpec().getBeforeExpr());
         }
 
         @Override
         @Nullable
         public Object resolveAfter(OperationLogCallback<?, ?> callback, OperationLogInfo info,
                                     @Nullable Object result, boolean succeeded) {
+            return resolveAfter(callback, info, result, succeeded, captureConfig());
+        }
+
+        @Override
+        @Nullable
+        public Object resolveAfter(OperationLogCallback<?, ?> callback,
+                                   OperationLogInfo info,
+                                   @Nullable Object result,
+                                   boolean succeeded,
+                                   ExecutionConfig config) {
             DiffSpec diffSpec = info.getDiffSpec();
             if (StringUtils.isBlank(diffSpec.getAfterExpr())) {
                 return null;
             }
             MethodInvocation invocation = ((MethodInvocationOperationLogCallback<?, ?>) callback).getInvocation();
-            return evalAfterSafely(invocation, result, succeeded, diffSpec.getAfterExpr());
+            return evalAfterSafely(config.spExprParser(), invocation, result, succeeded, diffSpec.getAfterExpr());
         }
     }
 
     /**
      * Built-in {@link OperationLogCallbackHandler} for programmatic {@link SimpleOperationLogCallback}.
      */
-    private final class SimpleCallbackHandler implements OperationLogCallbackHandler {
+    private final class SimpleCallbackHandler implements SnapshotAwareCallbackHandler {
 
         @Override
         public boolean supports(OperationLogCallback<?, ?> callback) {
@@ -663,6 +790,13 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
 
         @Override
         public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback, OperationLogContext context) {
+            return resolveInfo(callback, context, captureConfig());
+        }
+
+        @Override
+        public OperationLogInfo resolveInfo(OperationLogCallback<?, ?> callback,
+                                            OperationLogContext context,
+                                            ExecutionConfig config) {
             SimpleOperationLogCallback<?, ?> simpleCallback = (SimpleOperationLogCallback<?, ?>) callback;
             DiffSpec diffSpec = simpleCallback.getDiffSpec();
             String bizNo = simpleCallback.getBizNo() == null ? null : String.valueOf(simpleCallback.getBizNo());
@@ -685,6 +819,14 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         @Override
         @Nullable
         public Object resolveBefore(OperationLogCallback<?, ?> callback, OperationLogInfo info) {
+            return resolveBefore(callback, info, captureConfig());
+        }
+
+        @Override
+        @Nullable
+        public Object resolveBefore(OperationLogCallback<?, ?> callback,
+                                    OperationLogInfo info,
+                                    ExecutionConfig config) {
             Supplier<Object> beforeSupplier = info.getDiffSpec().getBeforeSupplier();
             return beforeSupplier == null ? null : invokeSupplierSafely(beforeSupplier);
         }
@@ -693,6 +835,16 @@ public class OperationLogTemplate implements OperationLogOperations, BeanFactory
         @Nullable
         public Object resolveAfter(OperationLogCallback<?, ?> callback, OperationLogInfo info,
                                     @Nullable Object result, boolean succeeded) {
+            return resolveAfter(callback, info, result, succeeded, captureConfig());
+        }
+
+        @Override
+        @Nullable
+        public Object resolveAfter(OperationLogCallback<?, ?> callback,
+                                   OperationLogInfo info,
+                                   @Nullable Object result,
+                                   boolean succeeded,
+                                   ExecutionConfig config) {
             Function<Object, Object> afterFunction = info.getDiffSpec().getAfterFunction();
             return afterFunction == null ? null : invokeAfterFunctionSafely(afterFunction, result);
         }

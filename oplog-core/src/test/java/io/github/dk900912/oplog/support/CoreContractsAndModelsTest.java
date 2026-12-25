@@ -417,6 +417,49 @@ class CoreContractsAndModelsTest {
     }
 
     @Test
+    void shouldManageActiveStrategyStackSafely() {
+        assertThat(OperationLogSynchronizationManager.hasActiveStrategy()).isFalse();
+        OperationLogSynchronizationManager.popStrategy(); // safe no-op on empty stack
+        assertThatThrownBy(() -> OperationLogSynchronizationManager.pushStrategy(null))
+                .isInstanceOf(NullPointerException.class);
+
+        ThreadLocal<OperationLogContext> holder = new ThreadLocal<>();
+        OperationLogContextStrategy custom = new OperationLogContextStrategy() {
+            @Override
+            public OperationLogContext clearContext() {
+                OperationLogContext prev = holder.get();
+                holder.remove();
+                return prev;
+            }
+
+            @Override
+            public OperationLogContext getContext() {
+                return holder.get();
+            }
+
+            @Override
+            public OperationLogContext setContext(OperationLogContext context) {
+                OperationLogContext prev = holder.get();
+                holder.set(context);
+                return prev;
+            }
+        };
+
+        OperationLogContext customCtx = new io.github.dk900912.oplog.context.OperationLogContextSupport(null);
+        custom.setContext(customCtx);
+        try {
+            OperationLogSynchronizationManager.pushStrategy(custom);
+            assertThat(OperationLogSynchronizationManager.hasActiveStrategy()).isTrue();
+            assertThat(OperationLogSynchronizationManager.getContext()).isSameAs(customCtx);
+        } finally {
+            OperationLogSynchronizationManager.popStrategy();
+            custom.clearContext();
+        }
+        assertThat(OperationLogSynchronizationManager.hasActiveStrategy()).isFalse();
+        assertThat(OperationLogSynchronizationManager.getContext()).isNull();
+    }
+
+    @Test
     void shouldLoadCustomContextStrategyViaSystemPropertyInIsolatedClassLoader() throws Exception {
         String prev = System.getProperty(Constants.CONTEXT_STRATEGY_SYSTEM_PROPERTY);
         try {

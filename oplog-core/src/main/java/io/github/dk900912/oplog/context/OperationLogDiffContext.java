@@ -12,6 +12,15 @@ import static io.github.dk900912.oplog.context.OperationLogContext.PREVIOUS_CONT
  * Public helper for business methods to supply before/after diff snapshots explicitly
  * without triggering extra database queries.
  * <p>
+ * Resolves the active {@link OperationLogContext} through {@link OperationLogSynchronizationManager},
+ * so snapshots automatically flow into custom {@link OperationLogContextStrategy} instances configured
+ * on a template for the current thread.
+ * <p>
+ * <strong>Cross-thread note:</strong> Because the active-strategy stack in
+ * {@link OperationLogSynchronizationManager} is itself thread-local, cross-thread child-thread
+ * propagation (such as {@code InheritableThreadLocal} or {@code TransmittableThreadLocal}) still
+ * requires configuring the strategy globally via {@code -Dspring.oplog.context.strategy=...}.
+ * <p>
  * Safe to invoke outside an active {@link OperationLogContext} (becomes a no-op with a debug log).
  *
  * @author dukui

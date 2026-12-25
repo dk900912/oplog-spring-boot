@@ -13,6 +13,7 @@ import io.github.dk900912.oplog.service.LogRecordCustomizer;
 import io.github.dk900912.oplog.diff.ChangeType;
 import io.github.dk900912.oplog.diff.DiffSpec;
 import io.github.dk900912.oplog.parser.EndpointResolver;
+import io.github.dk900912.oplog.parser.OperationLogSpelParser;
 import io.github.dk900912.oplog.parser.RequestMappingParser;
 import org.aopalliance.intercept.MethodInvocation;
 import org.junit.jupiter.api.AfterEach;
@@ -24,6 +25,7 @@ import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -424,16 +426,242 @@ class OperationLogTemplateTest {
                 .bizNo("9")
                 .action(() -> {
                     assertThat(holder.get()).isNotNull();
-                    assertThat(OperationLogSynchronizationManager.getContext()).isNull();
+                    assertThat(OperationLogSynchronizationManager.hasActiveStrategy()).isTrue();
+                    assertThat(OperationLogSynchronizationManager.getContext()).isSameAs(holder.get());
                     return "created";
                 })
                 .build());
 
         assertThat(result).isEqualTo("created");
         assertThat(holder.get()).isNull();
+        assertThat(OperationLogSynchronizationManager.hasActiveStrategy()).isFalse();
         assertThat(OperationLogSynchronizationManager.getContext()).isNull();
-        assertThat(strategyCalls).containsExactly("get", "set", "clear");
+        assertThat(strategyCalls).containsExactly("get", "set", "get", "clear");
         assertThat(records).hasSize(1);
+    }
+
+    @Test
+    void shouldRouteDiffContextToCustomStrategyIncludingNestedCallsAndCleanUp() {
+        List<LogRecord> defaultRecords = new ArrayList<>();
+        List<LogRecord> customARecords = new ArrayList<>();
+        List<LogRecord> customBRecords = new ArrayList<>();
+
+        OperationLogTemplate defaultTemplate = newTemplate(defaultRecords);
+
+        // Intentionally naive non-stacking strategy to prove nesting with default template never clobbers it
+        ThreadLocal<OperationLogContext> holderA = new ThreadLocal<>();
+        OperationLogContextStrategy strategyA = naiveStrategy(holderA);
+        OperationLogTemplate templateA = newTemplate(customARecords);
+        templateA.setContextStrategy(strategyA);
+
+        ThreadLocal<OperationLogContext> holderB = new ThreadLocal<>();
+        OperationLogContextStrategy strategyB = naiveStrategy(holderB);
+        OperationLogTemplate templateB = newTemplate(customBRecords);
+        templateB.setContextStrategy(strategyB);
+
+        // 1. Single custom strategy with putBefore / putAfter / putDiff
+        templateA.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                .bizCategory(BizCategory.UPDATE)
+                .bizTarget("A_SINGLE")
+                .bizNo("a-1")
+                .action(() -> {
+                    OperationLogDiffContext.putBefore(new VpcDto(1L, "old-a"));
+                    OperationLogDiffContext.putAfter(new VpcDto(1L, "new-a"));
+                    return "ok";
+                })
+                .build());
+
+        // 2. Outer=default -> Inner=customA (putDiff inside A must not leak into default)
+        defaultTemplate.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                .bizCategory(BizCategory.UPDATE)
+                .bizTarget("D_OUTER")
+                .bizNo("d-outer")
+                .action(() -> {
+                    OperationLogDiffContext.putBefore(new VpcDto(2L, "d-old"));
+                    templateA.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                            .bizCategory(BizCategory.UPDATE)
+                            .bizTarget("A_INNER")
+                            .bizNo("a-inner")
+                            .action(() -> {
+                                OperationLogDiffContext.putDiff(
+                                        new VpcDto(2L, "a-inner-old"),
+                                        new VpcDto(2L, "a-inner-new"));
+                                return "ok";
+                            })
+                            .build());
+                    OperationLogDiffContext.putAfter(new VpcDto(2L, "d-new"));
+                    return "ok";
+                })
+                .build());
+
+        // 3. Outer=customA -> Middle=default -> Inner=customB -> exception unwinds cleanly
+        assertThatThrownBy(() -> templateA.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                .bizCategory(BizCategory.UPDATE)
+                .bizTarget("A_OUTER")
+                .bizNo("a-outer")
+                .action(() -> {
+                    OperationLogDiffContext.putBefore(new VpcDto(3L, "a-outer-old"));
+                    defaultTemplate.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                            .bizCategory(BizCategory.UPDATE)
+                            .bizTarget("D_MID")
+                            .bizNo("d-mid")
+                            .action(() -> {
+                                OperationLogDiffContext.putDiff(
+                                        new VpcDto(3L, "d-mid-old"),
+                                        new VpcDto(3L, "d-mid-new"));
+                                assertThatThrownBy(() -> templateB.execute(
+                                        SimpleOperationLogCallback.<String, RuntimeException>builder()
+                                                .bizCategory(BizCategory.UPDATE)
+                                                .bizTarget("B_INNER")
+                                                .bizNo("b-inner")
+                                                .action(() -> {
+                                                    OperationLogDiffContext.putDiff(
+                                                            new VpcDto(3L, "b-old"),
+                                                            new VpcDto(3L, "b-new"));
+                                                    throw new IllegalStateException("inner boom");
+                                                })
+                                                .build()))
+                                        .isInstanceOf(IllegalStateException.class)
+                                        .hasMessage("inner boom");
+                                assertThat(holderB.get()).isNull();
+                                return "ok";
+                            })
+                            .build());
+                    assertThat(holderA.get()).isNotNull();
+                    OperationLogDiffContext.putAfter(new VpcDto(3L, "a-outer-new"));
+                    throw new RuntimeException("outer boom");
+                })
+                .build()))
+                .isInstanceOf(RuntimeException.class)
+                .hasMessage("outer boom");
+
+        assertThat(holderA.get()).isNull();
+        assertThat(holderB.get()).isNull();
+        assertThat(OperationLogSynchronizationManager.hasActiveStrategy()).isFalse();
+        assertThat(OperationLogSynchronizationManager.getContext()).isNull();
+
+        assertThat(customARecords).hasSize(3);
+        assertThat(customARecords.get(0).getContentDiff().get(0).before()).isEqualTo("old-a");
+        assertThat(customARecords.get(0).getContentDiff().get(0).after()).isEqualTo("new-a");
+        assertThat(customARecords.get(1).getContentDiff().get(0).before()).isEqualTo("a-inner-old");
+        assertThat(customARecords.get(1).getContentDiff().get(0).after()).isEqualTo("a-inner-new");
+        // outer boom failed with diffOnFailure=false -> no diff computed, but snapshots captured on A
+        assertThat(customARecords.get(2).getPreviousContent()).isEqualTo(new VpcDto(3L, "a-outer-old"));
+        assertThat(customARecords.get(2).getCurrentContent()).isEqualTo(new VpcDto(3L, "a-outer-new"));
+
+        assertThat(defaultRecords).hasSize(2);
+        // Inner default ran first inside outer A
+        assertThat(defaultRecords.get(0).getBizNo()).isEqualTo("d-outer");
+        assertThat(defaultRecords.get(0).getContentDiff().get(0).before()).isEqualTo("d-old");
+        assertThat(defaultRecords.get(0).getContentDiff().get(0).after()).isEqualTo("d-new");
+        assertThat(defaultRecords.get(1).getBizNo()).isEqualTo("d-mid");
+        assertThat(defaultRecords.get(1).getContentDiff().get(0).before()).isEqualTo("d-mid-old");
+        assertThat(defaultRecords.get(1).getContentDiff().get(0).after()).isEqualTo("d-mid-new");
+
+        assertThat(customBRecords).hasSize(1);
+        assertThat(customBRecords.get(0).getPreviousContent()).isEqualTo(new VpcDto(3L, "b-old"));
+        assertThat(customBRecords.get(0).getCurrentContent()).isEqualTo(new VpcDto(3L, "b-new"));
+    }
+
+    @Test
+    void shouldPreserveBeanFactoryWhenReplacingSpelParser() throws Throwable {
+        List<LogRecord> records = new ArrayList<>();
+        OperationLogTemplate template = newTemplate(records);
+        DefaultListableBeanFactory bf = new DefaultListableBeanFactory();
+        bf.registerSingleton("vpcRepo", new VpcRepo());
+        template.setBeanFactory(bf);
+
+        // Replace parser AFTER setBeanFactory — @vpcRepo must still resolve
+        template.setSpelParser(new OperationLogSpelParser());
+
+        Method updateMethod = DemoService.class.getDeclaredMethod("update", Long.class, String.class);
+        MethodInvocation updateInv = invocation(new DemoService(), updateMethod, new Object[]{10L, "after-name"},
+                () -> new VpcDto(10L, "after-name"));
+        template.execute(new MethodInvocationOperationLogCallback<Object, Throwable>(updateInv) {
+            @Override
+            public Object doWithOperationLog(OperationLogContext context) throws Throwable {
+                return updateInv.proceed();
+            }
+        });
+
+        assertThat(records).hasSize(1);
+        assertThat(records.get(0).getContentDiff()).hasSize(1);
+        assertThat(records.get(0).getContentDiff().get(0).before()).isEqualTo("before-name");
+        assertThat(records.get(0).getContentDiff().get(0).after()).isEqualTo("after-name");
+    }
+
+    @Test
+    void shouldRethrowFatalErrorWhenBusinessSucceededAndSuppressWhenBusinessFailed() {
+        // 1. Business succeeded + persist throws Error -> Error is rethrown
+        OperationLogTemplate template = new OperationLogTemplate("err-test");
+        template.setOperatorService(() -> new Operator("u1", "Alice"));
+        AssertionError persistError = new AssertionError("fatal persist error");
+        template.setLogRecordPersistenceService(record -> {
+            throw persistError;
+        });
+
+        assertThatThrownBy(() -> template.execute(SimpleOperationLogCallback.<String, RuntimeException>builder()
+                .bizCategory(BizCategory.UPDATE)
+                .bizTarget("VPC")
+                .bizNo("1")
+                .action(() -> "ok")
+                .build()))
+                .isSameAs(persistError);
+        assertThat(OperationLogSynchronizationManager.getContext()).isNull();
+
+        // 2. Business threw Exception + persist throws Error -> business Exception kept, Error suppressed
+        IllegalStateException bizEx = new IllegalStateException("biz failure");
+        assertThatThrownBy(() -> template.execute(SimpleOperationLogCallback.<String, IllegalStateException>builder()
+                .bizCategory(BizCategory.UPDATE)
+                .bizTarget("VPC")
+                .bizNo("2")
+                .action(() -> {
+                    throw bizEx;
+                })
+                .build()))
+                .isSameAs(bizEx)
+                .satisfies(thrown -> assertThat(thrown.getSuppressed()).containsExactly(persistError));
+
+        // 3. Business threw the SAME Error instance as persist -> no Self-suppression IllegalArgumentException
+        AtomicReference<Error> sharedRef = new AtomicReference<>();
+        AssertionError sharedError = new AssertionError("shared error");
+        sharedRef.set(sharedError);
+        template.setLogRecordPersistenceService(record -> {
+            throw sharedRef.get();
+        });
+        assertThatThrownBy(() -> template.execute(SimpleOperationLogCallback.<String, Error>builder()
+                .bizCategory(BizCategory.UPDATE)
+                .bizTarget("VPC")
+                .bizNo("3")
+                .action(() -> {
+                    throw sharedError;
+                })
+                .build()))
+                .isSameAs(sharedError)
+                .satisfies(thrown -> assertThat(thrown.getSuppressed()).isEmpty());
+    }
+
+    private OperationLogContextStrategy naiveStrategy(ThreadLocal<OperationLogContext> holder) {
+        return new OperationLogContextStrategy() {
+            @Override
+            public OperationLogContext clearContext() {
+                OperationLogContext prev = holder.get();
+                holder.remove();
+                return prev;
+            }
+
+            @Override
+            public OperationLogContext getContext() {
+                return holder.get();
+            }
+
+            @Override
+            public OperationLogContext setContext(OperationLogContext context) {
+                OperationLogContext prev = holder.get();
+                holder.set(context);
+                return prev;
+            }
+        };
     }
 
     @Test
