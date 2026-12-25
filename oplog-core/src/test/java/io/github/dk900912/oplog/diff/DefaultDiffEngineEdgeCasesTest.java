@@ -60,8 +60,8 @@ class DefaultDiffEngineEdgeCasesTest {
         assertThat(shallow).hasSize(1);
         assertThat(shallow.get(0).path()).isEqualTo("child.child");
         assertThat(shallow.get(0).changeType()).isEqualTo(ChangeType.CHANGED);
-        assertThat(shallow.get(0).before()).isSameAs(l3a);
-        assertThat(shallow.get(0).after()).isSameAs(l3b);
+        assertThat(shallow.get(0).before()).isEqualTo(Map.of("value", "n3", "child", "DepthNode"));
+        assertThat(shallow.get(0).after()).isEqualTo(Map.of("value", "n3", "child", "DepthNode"));
     }
 
     @Test
@@ -483,6 +483,249 @@ class DefaultDiffEngineEdgeCasesTest {
         }
     }
 
+    @Test
+    void shouldSanitizeSensitiveAndIgnoredFieldsOnTopLevelAndMaxDepthTruncation() {
+        MaskerRegistry registry = MaskerRegistry.defaults()
+                .register("API_TOKEN", v -> {
+                    if (v == null) {
+                        return null;
+                    }
+                    String s = String.valueOf(v);
+                    return s.startsWith("tok_") ? "tok_***" : "CUSTOM_" + s;
+                });
+        DefaultDiffEngine customEngine = new DefaultDiffEngine(registry);
+
+        SensitiveDetail d1 = new SensitiveDetail("secret-1", "13800138000", "tok_alpha", "hidden-1", "public-1");
+        SensitiveDetail d2 = new SensitiveDetail("secret-2", "13912345678", "tok_beta", "hidden-2", "public-2");
+        Map<String, Object> m1 = new LinkedHashMap<>();
+        m1.put("detail", d1);
+        m1.put("dropMe", "raw-drop-1");
+        Map<String, Object> m2 = new LinkedHashMap<>();
+        m2.put("detail", d2);
+        m2.put("dropMe", "raw-drop-2");
+
+        ContainerHolder before = new ContainerHolder(d1, List.of(d1), m1, new SensitiveDetail[]{d1});
+        ContainerHolder after = new ContainerHolder(d2, List.of(d2), m2, new SensitiveDetail[]{d2});
+
+        DiffOptions topLevelOpts = DiffOptions.builder()
+                .mode(DiffMode.TOP_LEVEL)
+                .ignoreFields(Set.of("detailMap.dropMe"))
+                .build();
+        List<FieldDiff> topLevelDiffs = customEngine.diff(before, after, topLevelOpts);
+        assertThat(topLevelDiffs).extracting(FieldDiff::path)
+                .containsExactlyInAnyOrder("detail", "detailList", "detailMap", "detailArray");
+
+        for (FieldDiff d : topLevelDiffs) {
+            String beforeStr = String.valueOf(d.before());
+            String afterStr = String.valueOf(d.after());
+            assertThat(beforeStr)
+                    .doesNotContain("secret-1", "13800138000", "tok_alpha", "hidden-1", "raw-drop-1");
+            assertThat(afterStr)
+                    .doesNotContain("secret-2", "13912345678", "tok_beta", "hidden-2", "raw-drop-2");
+        }
+        FieldDiff pojoDiff = topLevelDiffs.stream().filter(d -> d.path().equals("detail")).findFirst().orElseThrow();
+        assertThat(pojoDiff.before()).isInstanceOf(Map.class);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> pojoBefore = (Map<String, Object>) pojoDiff.before();
+        assertThat(pojoBefore)
+                .containsEntry("password", "***")
+                .containsEntry("phone", "138****8000")
+                .containsEntry("token", "tok_***")
+                .containsEntry("label", "public-1")
+                .doesNotContainKey("internalNote");
+
+        FieldDiff mapDiff = topLevelDiffs.stream().filter(d -> d.path().equals("detailMap")).findFirst().orElseThrow();
+        assertThat(mapDiff.before()).isInstanceOf(Map.class);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> mapBefore = (Map<String, Object>) mapDiff.before();
+        assertThat(mapBefore).doesNotContainKey("dropMe");
+        assertThat(String.valueOf(mapBefore.get("detail")))
+                .contains("***", "138****8000", "tok_***", "public-1")
+                .doesNotContain("secret-1", "13800138000", "tok_alpha", "hidden-1");
+
+        // Deep maxDepth=2 truncation must also never leak secrets
+        DepthSecretRoot r1 = new DepthSecretRoot(new DepthSecretMid(new SensitiveDetail("s-old", "13800138000", "tok_1", "ign-1", "l-1")));
+        DepthSecretRoot r2 = new DepthSecretRoot(new DepthSecretMid(new SensitiveDetail("s-new", "13912345678", "tok_2", "ign-2", "l-2")));
+        List<FieldDiff> depthDiffs = customEngine.diff(r1, r2, DiffOptions.builder().maxDepth(2).build());
+        assertThat(depthDiffs).hasSize(1);
+        assertThat(depthDiffs.get(0).path()).isEqualTo("mid.detail");
+        assertThat(String.valueOf(depthDiffs.get(0).before()))
+                .doesNotContain("s-old", "13800138000", "tok_1", "ign-1")
+                .contains("***", "138****8000", "tok_***", "l-1");
+        assertThat(String.valueOf(depthDiffs.get(0).after()))
+                .doesNotContain("s-new", "13912345678", "tok_2", "ign-2")
+                .contains("***", "139****5678", "tok_***", "l-2");
+
+        // Depth-truncated Map holding SensitiveDetail must not leak secrets even at exact maxDepth boundary
+        DepthSecretMapRoot mr1 = new DepthSecretMapRoot(new DepthSecretMapMid(Map.of("k", d1)));
+        DepthSecretMapRoot mr2 = new DepthSecretMapRoot(new DepthSecretMapMid(Map.of("k", d2)));
+        List<FieldDiff> depthMapDiffs = customEngine.diff(mr1, mr2, DiffOptions.builder().maxDepth(2).build());
+        assertThat(depthMapDiffs).hasSize(1);
+        assertThat(String.valueOf(depthMapDiffs.get(0).before()))
+                .doesNotContain("secret-1", "13800138000", "tok_alpha", "hidden-1");
+        assertThat(String.valueOf(depthMapDiffs.get(0).after()))
+                .doesNotContain("secret-2", "13912345678", "tok_beta", "hidden-2");
+    }
+
+    @Test
+    void shouldSanitizeSingleSideContainersAndArrays() {
+        MaskerRegistry registry = MaskerRegistry.defaults()
+                .register("API_TOKEN", v -> v == null ? null : "masked");
+        DefaultDiffEngine customEngine = new DefaultDiffEngine(registry);
+
+        SensitiveDetail d = new SensitiveDetail("top-secret", "13800138000", "tok_xyz", "ignored-secret", "ok");
+        ContainerHolder entity = new ContainerHolder(d, List.of(d), Map.of("entry", d), new SensitiveDetail[]{d});
+
+        List<FieldDiff> created = customEngine.diff(null, entity);
+        for (FieldDiff diff : created) {
+            assertThat(diff.changeType()).isEqualTo(ChangeType.ADDED);
+            assertThat(String.valueOf(diff.after()))
+                    .doesNotContain("top-secret", "13800138000", "tok_xyz", "ignored-secret");
+        }
+        assertThat(created).anySatisfy(diff -> {
+            assertThat(diff.path()).isEqualTo("detailList");
+            assertThat(diff.after()).isInstanceOf(List.class);
+            assertThat(String.valueOf(diff.after())).contains("***", "138****8000", "masked", "ok");
+        });
+        assertThat(created).anySatisfy(diff -> {
+            assertThat(diff.path()).isEqualTo("detailMap");
+            assertThat(diff.after()).isInstanceOf(Map.class);
+            assertThat(String.valueOf(diff.after())).contains("***", "138****8000", "masked", "ok");
+        });
+        assertThat(created).anySatisfy(diff -> {
+            assertThat(diff.path()).isEqualTo("detailArray");
+            assertThat(diff.after()).isInstanceOf(List.class);
+            assertThat(String.valueOf(diff.after())).contains("***", "138****8000", "masked", "ok");
+        });
+
+        List<FieldDiff> removed = customEngine.diff(entity, null);
+        for (FieldDiff diff : removed) {
+            assertThat(diff.changeType()).isEqualTo(ChangeType.REMOVED);
+            assertThat(String.valueOf(diff.before()))
+                    .doesNotContain("top-secret", "13800138000", "tok_xyz", "ignored-secret");
+        }
+
+        // Direct single-side root list/map/array
+        List<FieldDiff> rootListDiff = customEngine.diff(null, List.of(d));
+        assertThat(rootListDiff).hasSize(1);
+        assertThat(String.valueOf(rootListDiff.get(0).after()))
+                .doesNotContain("top-secret", "13800138000", "tok_xyz", "ignored-secret")
+                .contains("***", "138****8000", "masked", "ok");
+
+        // Cyclic container on single-side must terminate safely
+        ParentA cycleA = new ParentA("p");
+        ChildB cycleB = new ChildB("c");
+        cycleA.child = cycleB;
+        cycleB.parent = cycleA;
+        List<FieldDiff> cycleDiffs = customEngine.diff(null, new Object[]{cycleA});
+        assertThat(cycleDiffs).hasSize(1);
+        assertThat(cycleDiffs.get(0).after()).isInstanceOf(List.class);
+    }
+
+    @Test
+    void shouldMaskAndTruncateArrayFieldWithoutMutatingOrExposingArray() {
+        String[] rawPhones = {"13800138000", "13912345678", "13700001111"};
+        DiffOptions options = DiffOptions.builder().maxCollectionSize(2).build();
+
+        // Direct DiffValueSupport.sanitize check
+        Object sanitized = DiffValueSupport.sanitize(rawPhones, MaskType.PHONE, options);
+        assertThat(sanitized).isInstanceOf(List.class);
+        assertThat(sanitized).isEqualTo(List.of("138****8000", "139****5678", "...(1 more)"));
+        // Original array must remain completely unmodified
+        assertThat(rawPhones).containsExactly("13800138000", "13912345678", "13700001111");
+
+        // Through DefaultDiffEngine single-side diff (no double masking, no "...(1 more)" corruption)
+        MaskerRegistry registry = MaskerRegistry.defaults()
+                .register("WRAP", v -> "WRAP(" + v + ")");
+        DefaultDiffEngine wrapEngine = new DefaultDiffEngine(registry);
+        PhoneArrayHolder created = new PhoneArrayHolder(rawPhones, new String[]{"a1", "a2", "a3"});
+        List<FieldDiff> diffs = wrapEngine.diff(null, created, options);
+        assertThat(diffs).anySatisfy(d -> {
+            assertThat(d.path()).isEqualTo("phones");
+            assertThat(d.after()).isInstanceOf(List.class);
+            assertThat(d.after()).isEqualTo(List.of("138****8000", "139****5678", "...(1 more)"));
+            assertThat(d.afterText()).isEqualTo("[138****8000, 139****5678, ...(1 more)]");
+        });
+        assertThat(diffs).anySatisfy(d -> {
+            assertThat(d.path()).isEqualTo("tokens");
+            assertThat(d.after()).isEqualTo(List.of("WRAP(a1)", "WRAP(a2)", "...(1 more)"));
+        });
+        assertThat(rawPhones).containsExactly("13800138000", "13912345678", "13700001111");
+
+        // Primitive array truncation
+        Object sanitizedInts = DiffValueSupport.sanitize(new int[]{10, 20, 30}, MaskType.NONE, options);
+        assertThat(sanitizedInts).isEqualTo(List.of(10, 20, "...(1 more)"));
+
+        // TOP_LEVEL comparison on annotated array
+        PhoneArrayHolder before = new PhoneArrayHolder(new String[]{"13800138000"}, null);
+        PhoneArrayHolder after = new PhoneArrayHolder(rawPhones, null);
+        List<FieldDiff> topLevelArrayDiff = wrapEngine.diff(before, after,
+                DiffOptions.builder().mode(DiffMode.TOP_LEVEL).maxCollectionSize(2).build());
+        assertThat(topLevelArrayDiff).hasSize(1);
+        assertThat(topLevelArrayDiff.get(0).before()).isEqualTo(List.of("138****8000"));
+        assertThat(topLevelArrayDiff.get(0).after()).isEqualTo(List.of("138****8000", "139****5678", "...(1 more)"));
+    }
+
+    @Test
+    void shouldPreserveKeyedFallbackTruncationCountAndFullPathIgnore() {
+        KeyedSecretItem i1 = new KeyedSecretItem(1L, "tok_1111");
+        KeyedSecretItem i2 = new KeyedSecretItem(1L, "tok_2222");
+        KeyedSecretItem i3 = new KeyedSecretItem(2L, "tok_3333");
+        KeyedSecretHolder dupBefore = new KeyedSecretHolder(List.of(i1, i2, i3));
+        KeyedSecretHolder dupAfter = new KeyedSecretHolder(List.of(i1));
+
+        MaskerRegistry registry = MaskerRegistry.defaults().register("API_TOKEN", v -> "tok_***");
+        DefaultDiffEngine customEngine = new DefaultDiffEngine(registry);
+
+        DiffOptions options = DiffOptions.builder()
+                .maxCollectionSize(2)
+                .ignoreFields(Set.of("items[0].token"))
+                .build();
+        List<FieldDiff> diffs = customEngine.diff(dupBefore, dupAfter, options);
+        assertThat(diffs).hasSize(1);
+        @SuppressWarnings("unchecked")
+        List<Object> beforeList = (List<Object>) diffs.get(0).before();
+        assertThat(beforeList).hasSize(3);
+        assertThat(beforeList.get(2)).isEqualTo("...(1 more)");
+        @SuppressWarnings("unchecked")
+        Map<String, Object> firstItem = (Map<String, Object>) beforeList.get(0);
+        assertThat(firstItem).doesNotContainKey("token");
+        assertThat(String.valueOf(beforeList.get(1))).contains("tok_***").doesNotContain("2222");
+    }
+
+    @Test
+    void shouldUsePublicGettersWithoutFieldAccessAndSkipIgnoredFieldAccessibility() throws Exception {
+        PublicGetterPojo before = new PublicGetterPojo("old-name", "ignored-1");
+        PublicGetterPojo after = new PublicGetterPojo("new-name", "ignored-2");
+
+        DiffClassMetadata metadata = DiffClassMetadata.introspect(PublicGetterPojo.class);
+        assertThat(metadata.properties()).anyMatch(p ->
+                p.name().equals("name") && !p.ignored() && p.getter() != null && p.field() == null);
+        assertThat(metadata.properties()).anyMatch(p ->
+                p.name().equals("ignoredSecret") && p.ignored() && p.field() == null && p.getter() == null);
+
+        List<FieldDiff> diffs = engine.diff(before, after);
+        assertThat(diffs).hasSize(1);
+        assertThat(diffs.get(0).path()).isEqualTo("name");
+        assertThat(diffs.get(0).before()).isEqualTo("old-name");
+        assertThat(diffs.get(0).after()).isEqualTo("new-name");
+        assertThat(before.getterCalls).isEqualTo(1);
+        assertThat(after.getterCalls).isEqualTo(1);
+
+        // Public record should also skip ignored component accessor resolution
+        DiffClassMetadata recMeta = DiffClassMetadata.introspect(PublicSecretRecord.class);
+        assertThat(recMeta.properties()).anyMatch(p ->
+                p.name().equals("label") && !p.ignored() && p.getter() != null);
+        assertThat(recMeta.properties()).anyMatch(p ->
+                p.name().equals("secret") && p.ignored() && p.getter() == null && p.field() == null);
+
+        // JDK class with private fields should never throw InaccessibleObjectException
+        List<FieldDiff> jdkDiff = engine.diff(
+                java.util.regex.Pattern.compile("a"),
+                java.util.regex.Pattern.compile("b"));
+        assertThat(jdkDiff).hasSize(1);
+    }
+
     static class EmptyBean {}
 
     static class DepthNode {
@@ -689,6 +932,76 @@ class DefaultDiffEngineEdgeCasesTest {
     static class BaseShadow {
         final String value = "base";
     }
+
+    static class SensitiveDetail {
+        @DiffField(mask = MaskType.PASSWORD)
+        final String password;
+        @DiffField(mask = MaskType.PHONE)
+        final String phone;
+        @DiffField(maskName = "API_TOKEN")
+        final String token;
+        @DiffIgnore
+        final String internalNote;
+        final String label;
+
+        SensitiveDetail(String password, String phone, String token, String internalNote, String label) {
+            this.password = password;
+            this.phone = phone;
+            this.token = token;
+            this.internalNote = internalNote;
+            this.label = label;
+        }
+    }
+
+    record ContainerHolder(
+            SensitiveDetail detail,
+            List<SensitiveDetail> detailList,
+            Map<String, Object> detailMap,
+            SensitiveDetail[] detailArray
+    ) {}
+
+    record DepthSecretMid(SensitiveDetail detail) {}
+
+    record DepthSecretRoot(DepthSecretMid mid) {}
+
+    record DepthSecretMapMid(Map<String, SensitiveDetail> map) {}
+
+    record DepthSecretMapRoot(DepthSecretMapMid mid) {}
+
+    static class PhoneArrayHolder {
+        @DiffField(mask = MaskType.PHONE)
+        final String[] phones;
+        @DiffField(maskName = "WRAP")
+        final String[] tokens;
+
+        PhoneArrayHolder(String[] phones, String[] tokens) {
+            this.phones = phones;
+            this.tokens = tokens;
+        }
+    }
+
+    public static class PublicGetterPojo {
+        private final String name;
+        @DiffIgnore
+        private final String ignoredSecret;
+        transient int getterCalls;
+
+        public PublicGetterPojo(String name, String ignoredSecret) {
+            this.name = name;
+            this.ignoredSecret = ignoredSecret;
+        }
+
+        public String getName() {
+            getterCalls++;
+            return name;
+        }
+
+        public String getIgnoredSecret() {
+            return ignoredSecret;
+        }
+    }
+
+    public record PublicSecretRecord(String label, @DiffIgnore String secret) {}
 
     static class ChildShadow extends BaseShadow {
         final String value;

@@ -154,18 +154,26 @@ final class DiffValueSupport {
             return null;
         }
         if (value instanceof Collection<?> col) {
-            List<Object> result = new ArrayList<>(Math.min(col.size(), options.maxCollectionSize() + 1));
-            int i = 0;
-            for (Object elem : col) {
-                if (i++ >= options.maxCollectionSize()) {
-                    result.add("...(" + (col.size() - options.maxCollectionSize()) + " more)");
-                    break;
-                }
-                result.add(sanitizeScalar(elem, masker, options));
-            }
-            return result;
+            return sanitizeCollection(col, masker, options);
+        }
+        if (value.getClass().isArray()) {
+            return sanitizeCollection(toList(value), masker, options);
         }
         return sanitizeScalar(value, masker, options);
+    }
+
+    private static List<Object> sanitizeCollection(Collection<?> col, @Nullable ValueMasker masker, DiffOptions options) {
+        int max = options.maxCollectionSize();
+        List<Object> result = new ArrayList<>(Math.min(col.size(), max + 1));
+        int i = 0;
+        for (Object elem : col) {
+            if (i++ >= max) {
+                result.add("...(" + (col.size() - max) + " more)");
+                break;
+            }
+            result.add(sanitizeScalar(elem, masker, options));
+        }
+        return result;
     }
 
     @Nullable

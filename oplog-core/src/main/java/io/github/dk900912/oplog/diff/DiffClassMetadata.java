@@ -1,8 +1,11 @@
 package io.github.dk900912.oplog.diff;
 
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.lang.annotation.Annotation;
+import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.AnnotatedElement;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -21,6 +24,8 @@ import java.util.Map;
  * @author dukui
  */
 final class DiffClassMetadata {
+
+    private static final Logger logger = LoggerFactory.getLogger(DiffClassMetadata.class);
 
     private final List<PropertyMeta> properties;
     @Nullable
@@ -56,13 +61,24 @@ final class DiffClassMetadata {
             RecordComponent component = components[i];
             String name = component.getName();
             Method accessor = component.getAccessor();
-            accessor.setAccessible(true);
             Field backingField = findDeclaredField(type, name);
 
             DiffField diffField = findAnnotation(DiffField.class, component, accessor, backingField);
             boolean ignored = findAnnotation(DiffIgnore.class, component, accessor, backingField) != null
                     || (diffField != null && diffField.ignore());
             boolean isKey = findAnnotation(DiffKey.class, component, accessor, backingField) != null;
+
+            Method usableAccessor = null;
+            if (!ignored) {
+                if (tryMakeAccessible(accessor, accessor.getDeclaringClass(), accessor.getModifiers())) {
+                    usableAccessor = accessor;
+                } else {
+                    logger.warn("Skipping inaccessible record component '{}' on {} (expose public record or open module)",
+                            name, type.getName());
+                }
+            }
+            boolean effectiveIgnored = ignored || usableAccessor == null;
+            boolean effectiveIsKey = !effectiveIgnored && isKey;
 
             String displayName = (diffField != null && !diffField.name().isEmpty()) ? diffField.name() : name;
             int order = diffField == null ? Integer.MAX_VALUE : diffField.order();
@@ -71,7 +87,7 @@ final class DiffClassMetadata {
             String dateFormat = diffField == null ? "" : diffField.dateFormat();
 
             result.add(new PropertyMeta(
-                    name, displayName, order, i, ignored, isKey, mask, maskName, dateFormat, accessor, null));
+                    name, displayName, order, i, effectiveIgnored, effectiveIsKey, mask, maskName, dateFormat, usableAccessor, null));
         }
         return result;
     }
@@ -93,7 +109,6 @@ final class DiffClassMetadata {
                 if (Modifier.isStatic(modifiers) || Modifier.isTransient(modifiers) || field.isSynthetic()) {
                     continue;
                 }
-                field.setAccessible(true);
                 String name = field.getName();
                 Method getter = findGetter(clazz, name, field.getType());
 
@@ -102,6 +117,21 @@ final class DiffClassMetadata {
                         || (diffField != null && diffField.ignore());
                 boolean isKey = findAnnotation(DiffKey.class, field, getter) != null;
 
+                Method usableGetter = null;
+                Field usableField = null;
+                if (!ignored) {
+                    if (getter != null && tryMakeAccessible(getter, getter.getDeclaringClass(), getter.getModifiers())) {
+                        usableGetter = getter;
+                    } else if (tryMakeAccessible(field, clazz, modifiers)) {
+                        usableField = field;
+                    } else {
+                        logger.warn("Skipping inaccessible property '{}' on {} (add public getter or open module)",
+                                name, clazz.getName());
+                    }
+                }
+                boolean effectiveIgnored = ignored || (usableGetter == null && usableField == null);
+                boolean effectiveIsKey = !effectiveIgnored && isKey;
+
                 String displayName = (diffField != null && !diffField.name().isEmpty()) ? diffField.name() : name;
                 int order = diffField == null ? Integer.MAX_VALUE : diffField.order();
                 MaskType mask = diffField == null ? MaskType.NONE : diffField.mask();
@@ -109,10 +139,18 @@ final class DiffClassMetadata {
                 String dateFormat = diffField == null ? "" : diffField.dateFormat();
 
                 byName.put(name, new PropertyMeta(
-                        name, displayName, order, index++, ignored, isKey, mask, maskName, dateFormat, getter, field));
+                        name, displayName, order, index++, effectiveIgnored, effectiveIsKey,
+                        mask, maskName, dateFormat, usableGetter, usableField));
             }
         }
         return new ArrayList<>(byName.values());
+    }
+
+    private static boolean tryMakeAccessible(AccessibleObject member, Class<?> declaringClass, int modifiers) {
+        if (Modifier.isPublic(declaringClass.getModifiers()) && Modifier.isPublic(modifiers)) {
+            return true;
+        }
+        return member.trySetAccessible();
     }
 
     @Nullable
@@ -130,9 +168,6 @@ final class DiffClassMetadata {
         Method getter = findNoArgMethod(type, "get" + capitalized);
         if (getter == null && (fieldType == boolean.class || fieldType == Boolean.class)) {
             getter = findNoArgMethod(type, "is" + capitalized);
-        }
-        if (getter != null) {
-            getter.setAccessible(true);
         }
         return getter;
     }
