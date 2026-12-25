@@ -38,8 +38,7 @@ public class OperationLogSpelParser implements Parser<SpelEvaluationTarget> {
 
     private final ConcurrentHashMap<String, Expression> expressionCache = new ConcurrentHashMap<>(128);
 
-    @Nullable
-    private BeanFactoryResolver beanFactoryResolver;
+    private volatile @Nullable BeanFactoryResolver beanFactoryResolver;
 
     public void setBeanFactory(@Nullable BeanFactory beanFactory) {
         this.beanFactoryResolver = beanFactory == null ? null : new BeanFactoryResolver(beanFactory);
@@ -92,8 +91,9 @@ public class OperationLogSpelParser implements Parser<SpelEvaluationTarget> {
 
         MethodBasedEvaluationContext context =
                 new MethodBasedEvaluationContext(rootObject, method, arguments, PARAMETER_NAME_DISCOVERER);
-        if (this.beanFactoryResolver != null) {
-            context.setBeanResolver(this.beanFactoryResolver);
+        BeanFactoryResolver resolver = this.beanFactoryResolver;
+        if (resolver != null) {
+            context.setBeanResolver(resolver);
         }
         if (bindNullResult || info.getResult() != null) {
             context.setVariable(RESULT_VARIABLE, info.getResult());

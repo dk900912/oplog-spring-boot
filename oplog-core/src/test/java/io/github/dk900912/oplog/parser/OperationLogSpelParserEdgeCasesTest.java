@@ -7,6 +7,15 @@ import org.springframework.beans.factory.support.DefaultListableBeanFactory;
 
 import java.lang.reflect.AccessibleObject;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -61,6 +70,78 @@ class OperationLogSpelParserEdgeCasesTest {
         assertThat(parser.parseExpression(inv1, null, false, "@anyBean.run()")).isNull();
     }
 
+    @Test
+    void shouldHandleConcurrentSetBeanFactoryAndParseExpressionSafely() throws Exception {
+        DefaultListableBeanFactory bf = new DefaultListableBeanFactory();
+        bf.registerSingleton("echoBean", new EchoBean());
+
+        OperationLogSpelParser parser = new OperationLogSpelParser();
+        parser.setBeanFactory(bf);
+
+        Method method = TargetBean.class.getDeclaredMethod("exec", Long.class, String.class);
+        MethodInvocation inv = invocation(new TargetBean(), method, new Object[]{1L, "test"});
+
+        int readers = 4;
+        int iterationsPerReader = 200;
+        CountDownLatch startGate = new CountDownLatch(1);
+        AtomicBoolean keepToggling = new AtomicBoolean(true);
+        ConcurrentLinkedQueue<Throwable> failures = new ConcurrentLinkedQueue<>();
+
+        ExecutorService executor = Executors.newFixedThreadPool(readers + 1);
+        try {
+            Future<?> writer = executor.submit(() -> {
+                try {
+                    startGate.await();
+                    boolean enabled = false;
+                    while (keepToggling.get()) {
+                        parser.setBeanFactory(enabled ? bf : null);
+                        enabled = !enabled;
+                    }
+                } catch (Throwable ex) {
+                    failures.add(ex);
+                }
+            });
+
+            List<Future<?>> readerFutures = new ArrayList<>();
+            for (int r = 0; r < readers; r++) {
+                readerFutures.add(executor.submit(() -> {
+                    try {
+                        startGate.await();
+                        for (int i = 0; i < iterationsPerReader; i++) {
+                            Object beanResult = parser.parseExpression(inv, null, false, "@echoBean.echo(#name)");
+                            if (beanResult != null && !"echo:test".equals(beanResult)) {
+                                failures.add(new AssertionError("Unexpected bean evaluation result: " + beanResult));
+                            }
+                            Object paramResult = parser.parseExpression(inv, null, false, "#id + ':' + #name");
+                            if (!"1:test".equals(paramResult)) {
+                                failures.add(new AssertionError("Unexpected param evaluation result: " + paramResult));
+                            }
+                        }
+                    } catch (Throwable ex) {
+                        failures.add(ex);
+                    }
+                }));
+            }
+
+            startGate.countDown();
+            for (Future<?> reader : readerFutures) {
+                reader.get(15, TimeUnit.SECONDS);
+            }
+            keepToggling.set(false);
+            writer.get(15, TimeUnit.SECONDS);
+        } finally {
+            keepToggling.set(false);
+            executor.shutdownNow();
+        }
+
+        assertThat(failures).isEmpty();
+
+        parser.setBeanFactory(bf);
+        assertThat(parser.parseExpression(inv, null, false, "@echoBean.echo(#name)")).isEqualTo("echo:test");
+        parser.setBeanFactory(null);
+        assertThat(parser.parseExpression(inv, null, false, "@echoBean.echo(#name)")).isNull();
+    }
+
     private MethodInvocation invocation(Object target, Method method, Object[] args) {
         return new MethodInvocation() {
             @Override
@@ -92,5 +173,11 @@ class OperationLogSpelParserEdgeCasesTest {
 
     static class TargetBean {
         public void exec(Long id, String name) {}
+    }
+
+    static class EchoBean {
+        public String echo(String value) {
+            return "echo:" + value;
+        }
     }
 }
